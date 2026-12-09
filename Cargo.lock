@@ -1477,7 +1477,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hm-assets"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "hm-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "hm-compile"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam",
  "hm-assets",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "hm-doc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam",
  "hm-geom",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "hm-edit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "hm-editeur"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "hm-espace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam",
  "hm-scene",
@@ -1598,14 +1598,14 @@ dependencies = [
 
 [[package]]
 name = "hm-fgd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hm-assets",
 ]
 
 [[package]]
 name = "hm-geom"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam",
  "hm-vmf",
@@ -1613,11 +1613,11 @@ dependencies = [
 
 [[package]]
 name = "hm-langue"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "hm-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "hm-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "hm-regles"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "glam",
@@ -1677,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "hm-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "hm-scene"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "hm-signal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "glam",
@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "hm-tour"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1738,7 +1738,7 @@ dependencies = [
 
 [[package]]
 name = "hm-vmf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
 ]
