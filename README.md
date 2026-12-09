@@ -26,8 +26,8 @@ that it adds what a large map needs: a game-accurate renderer, continuous checki
   reopen in Hammer++ without a single warning.
 - **Everything can be undone**: every change, whether it comes from the mouse, the keyboard, the command line or an MCP
   client, is one step of an unlimited history (Ctrl+Z).
-- **The real game files**: models, materials and textures are read from the folders and VPK archives of Garry's Mod
-  and its addons, the same way the engine does it.
+- **The real game files**: models, materials and textures are read from the folders, VPK archives, `cfg/mountdepots.txt`
+  and `cfg/mount.cfg` mounts of Garry's Mod and its addons, the same way the engine does it.
 
 > The user interface is available in English and French: **Tools → Options → Langue / Language**. On first launch it
 > is French on a French Windows, English otherwise. The command-line tool and the MCP server stay in French.
@@ -38,33 +38,41 @@ that it adds what a large map needs: a game-accurate renderer, continuous checki
 
 - Hammer tools: selection (groups, objects or single solids), block and primitives (cylinder, spike, sphere, arch,
   stairs, wedge), entities, textures (apply, align, justify, replace), clipping, vertex editing.
-- Displacements: create, sculpt, paint alpha, sew.
-- Decals and overlays placed with one click on a face.
-- Visgroups (including automatic ones), multiple cordons, groups, prefabs, `func_instance` drawn in place.
-- "Object Properties" window on double click: FGD keys, flags, outputs and inputs.
-- Hammer++ tools: prop sprinkling, polygon, magnifier, eyedropper, local or global gizmo.
+- Displacements: create, sculpt, paint alpha, sew and subdivide (Catmull-Clark, with Subdiv Normal sculpting).
+- Decals and overlays placed with one click on a face, with 3D corner handles for `info_overlay`.
+- Visgroups (including automatic ones), multiple cordons with 2D drag/resize handles, groups, prefabs, nested
+  `func_instance` with point entities and `$variable` substitution drawn in place.
+- "Object Properties" window on double click: FGD keys, flags, outputs, inputs, tri-state VisGroup tab, Comments field
+  and SmartEdit toggle.
+- Hammer++ tools: prop sprinkling, physics simulation (rigid-body drop and stacking using `.phy` collision hulls),
+  polygon, magnifier, eyedropper, local or global gizmo, real `.mdl` bounds and prop-on-prop placement.
 - Propper: turn brushes into a `.mdl` model compiled by studiomdl.
 - Autosave and crash recovery.
 
 ### See the map as the game draws it
 
 - Models with their skins, bodygroups and the pose of their first sequence; translucent, alpha-tested and blended
-  (`WorldVertexTransition`) materials.
-- `$envmap` reflections on water, glass and floors, with the engine's masks.
+  (`WorldVertexTransition`, including `$basetexturetransform2`) materials.
+- `$envmap` reflections on water, glass and floors, with masks, `$envmapcontrast`, `$envmapsaturation` and linear
+  `$normalmap` water ripples.
 - 2D sky and 3D skybox (Alt+V).
-- Lighting preview (Ctrl+F5): the map's lights, spotlights, sun and sky, with shadows.
+- Lighting preview (Ctrl+F5): the map's lights, spotlights, sun and sky (including `_lightHDR`/`_ambientHDR`), with
+  camera-centered sun shadows and soft `SunSpreadAngle` PCF penumbra.
+- Fast editing on large maps: incremental scene rebuild (`CacheScene`) and persistent GPU buffers with 16 KB block diff
+  uploads (~11 ms per edit on `rp_rockford_v2b`).
 - FGD helpers: icons, entity links, ropes, light spheres and cones.
 
 <p align="center"><img src="docs/images/eclairage.jpg" alt="Lighting preview of a hall" width="70%"></p>
 
 ### Checking and compiling
 
-- Continuous checking: 51 rules (geometry, game files, physics, engine budgets) plus Hammer's own checks (Alt+P). Some
-  can be fixed in one click: a missing material, for example, gets a suggested replacement taken from the closest
-  match in the game files.
+- Continuous checking: 52 rules (geometry, game files including missing `env_cubemap` for `$envmap` surfaces, physics,
+  engine budgets) plus Hammer's own checks (Alt+P), automatically refreshed after edits and undo. Some can be fixed in
+  one click (closest missing material replacement, placing an `env_cubemap`, etc.).
 - Engine budgets read from the vbsp log.
-- vbsp, vvis and vrad compilation from the window, with a choice of executables (VVIS++ for instance). Leaks are traced
-  in the views, and the game can be launched on the compiled map.
+- vbsp, vvis and vrad compilation from the window, with a choice of executables (VVIS++ for instance) and complete BSP
+  asset packing (recursive VMT `include`/Patch, sounds, soundscripts, soundscapes, `.pcf` particles, vscripts). Leaks
+  are traced in the views, and the game can be launched on the compiled map.
 - In-game report addon for Garry's Mod (`addon/`): `!defaut <sentence>` records the position, the view, the map
   revision and a screenshot; Hammer Master renders the same view next to it.
 
@@ -142,10 +150,10 @@ commands from `hm-doc`.
 | `hm-doc` | the core: document, undoable commands, history, visgroups, cordons |
 | `hm-geom` | geometry: from planes to polygons, displacements |
 | `hm-fgd` | FGD parsing (entity classes) |
-| `hm-assets` | game files: folders, VPKs, materials, textures, models |
+| `hm-assets` | game files: folders, VPKs, `mountdepots.txt` / `mount.cfg`, materials, textures, models, sounds, particles |
 | `hm-scene` | the scene used by the renderer, the queries and the rules |
-| `hm-render` | wgpu renderer: world, models, sky, lighting, object IDs |
-| `hm-edit` | high-level editing: checking, Propper, sprinkling, room layouts |
+| `hm-render` | wgpu renderer: world, models, sky, lighting & shadows, persistent GPU buffers, object IDs |
+| `hm-edit` | high-level editing: checking, BSP packing, Propper, sprinkling, physics, room layouts |
 | `hm-regles` | checking rules and engine budgets |
 | `hm-compile` | vbsp, vvis, vrad, game launch, comparison with Hammer++ |
 | `hm-espace`, `hm-model`, `hm-tour`, `hm-signal` | free space, semantic model, automatic tour, in-game reports |
