@@ -321,6 +321,13 @@ impl Editeur {
             if ui.add_enabled(!c.liste.is_empty(), egui::Checkbox::new(&mut actif, crate::langue::t("actif"))).on_hover_text(crate::langue::t("seul ce qui touche une boîte d'un cordon coché est compilé et montré")).changed() {
                 nouveau = Some(hm_doc::Cordons { actif, liste: c.liste.clone() });
             }
+            if c.liste.is_empty() {
+                self.editer_cordon = false;
+            }
+            let b = egui::Button::new(crate::langue::t("Poignées 2D")).selected(self.editer_cordon);
+            if ui.add_enabled(!c.liste.is_empty(), b).on_hover_text(crate::langue::t("tirer les poignées ou déplacer les boîtes du cordon choisi dans les vues 2D (Échap pour quitter)")).clicked() {
+                self.editer_cordon = !self.editer_cordon;
+            }
         });
         if c.liste.is_empty() {
             ui.label(egui::RichText::new(crate::langue::t("aucun : sélectionner des objets puis « Nouveau »")).weak());

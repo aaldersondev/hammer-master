@@ -6,12 +6,30 @@ use std::collections::HashMap;
 use hm_doc::{Commande, Document, Entite};
 use hm_fgd::{Fgd, Propriete};
 
-#[derive(Default)]
 pub struct Proprietes {
     /// Texte en cours de saisie, par (entité, clé).
     tampons: HashMap<(u64, String), String>,
     nouvelle_cle: (String, String),
     pub filtre_classes: String,
+    /// Comme la case « SmartEdit » de Hammer : cochée = champs typés du FGD, décochée = clés/valeurs brutes.
+    pub smart_edit: bool,
+    /// Texte en cours de saisie pour le champ « Comments » (`editor.comments`).
+    pub tampon_commentaire: Option<(Vec<hm_doc::Ref>, String)>,
+    /// Nom d'un nouveau visgroup créé depuis l'onglet VisGroup de Propriétés.
+    pub nouveau_visgroup: String,
+}
+
+impl Default for Proprietes {
+    fn default() -> Self {
+        Proprietes {
+            tampons: HashMap::new(),
+            nouvelle_cle: (String::new(), String::new()),
+            filtre_classes: String::new(),
+            smart_edit: true,
+            tampon_commentaire: None,
+            nouveau_visgroup: String::new(),
+        }
+    }
 }
 
 /// Valeur d'une clé pour un ensemble d'entités : commune, ou différente d'une entité à l'autre.
@@ -53,6 +71,9 @@ impl Proprietes {
             if classe_nom.is_empty() {
                 ui.label(crate::langue::t("(classes différentes)"));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(&mut self.smart_edit, "SmartEdit").on_hover_text(crate::langue::t("décocher pour éditer les clés et valeurs brutes du VMF"));
+            });
         });
         if !monde {
             ui.horizontal(|ui| {
@@ -109,31 +130,34 @@ impl Proprietes {
         let mut connues: Vec<String> = Vec::new();
         egui::ScrollArea::vertical().id_salt("props").auto_shrink([false, true]).max_height(ui.available_height() - 140.0).show(ui, |ui| {
             egui::Grid::new("cles").num_columns(2).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
-                if let Some(c) = &classe {
-                    for p in &c.proprietes {
-                        connues.push(p.nom.to_ascii_lowercase());
-                        if p.nom.eq_ignore_ascii_case("classname") {
-                            continue;
+                if self.smart_edit {
+                    if let Some(c) = &classe {
+                        for p in &c.proprietes {
+                            connues.push(p.nom.to_ascii_lowercase());
+                            if p.nom.eq_ignore_ascii_case("classname") {
+                                continue;
+                            }
+                            let actuel = valeur(&ents, &p.nom);
+                            let rep = ui.label(if p.libelle.is_empty() { p.nom.clone() } else { p.libelle.clone() });
+                            let aide = format!("{} ({})\n{}{}", p.nom, p.genre, p.description.replace("\\n", "\n"), p.defaut.as_ref().map(|d| tr!("\npar défaut : {d}", "\ndefault: {d}")).unwrap_or_default());
+                            rep.on_hover_text(aide);
+                            self.champ(ui, p, actuel, cle_tampon, faces, &mut |k, v| poser(&mut out, k, v));
+                            ui.end_row();
                         }
-                        let actuel = valeur(&ents, &p.nom);
-                        let rep = ui.label(if p.libelle.is_empty() { p.nom.clone() } else { p.libelle.clone() });
-                        let aide = format!("{} ({})\n{}{}", p.nom, p.genre, p.description.replace("\\n", "\n"), p.defaut.as_ref().map(|d| tr!("\npar défaut : {d}", "\ndefault: {d}")).unwrap_or_default());
-                        rep.on_hover_text(aide);
-                        self.champ(ui, p, actuel, cle_tampon, faces, &mut |k, v| poser(&mut out, k, v));
-                        ui.end_row();
                     }
                 }
-                // les clés que le FGD ne décrit pas
+                // clés brutes (toutes si SmartEdit est décoché, sinon celles que le FGD ne décrit pas)
                 let mut autres: Vec<(String, String)> = Vec::new();
                 for (k, _) in &ents[0].cles {
                     let kb = k.to_ascii_lowercase();
-                    if kb == "classname" || connues.contains(&kb) || autres.iter().any(|(x, _)| x.eq_ignore_ascii_case(k)) {
+                    if (self.smart_edit && (kb == "classname" || connues.contains(&kb))) || autres.iter().any(|(x, _)| x.eq_ignore_ascii_case(k)) {
                         continue;
                     }
                     autres.push((k.clone(), valeur(&ents, k).unwrap_or_default()));
                 }
                 for (k, v) in autres {
-                    ui.label(egui::RichText::new(&k).italics());
+                    let label = if self.smart_edit { egui::RichText::new(&k).italics() } else { egui::RichText::new(&k).monospace() };
+                    ui.label(label);
                     ui.horizontal(|ui| {
                         let cle = (cle_tampon, k.clone());
                         let mut t = self.tampons.get(&cle).cloned().unwrap_or_else(|| v.clone());
@@ -145,7 +169,7 @@ impl Proprietes {
                             poser(&mut out, &k, Some(t));
                             self.tampons.remove(&cle);
                         }
-                        if ui.small_button("x").on_hover_text(crate::langue::t("retirer la clé")).clicked() {
+                        if !k.eq_ignore_ascii_case("classname") && ui.small_button("x").on_hover_text(crate::langue::t("retirer la clé")).clicked() {
                             poser(&mut out, &k, None);
                         }
                     });

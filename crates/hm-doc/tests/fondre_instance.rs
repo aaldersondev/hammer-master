@@ -57,3 +57,29 @@ fn fondre_une_instance() {
     let Ref::Entite(autre) = s.executer(Commande::CreerEntite { classe: "info_target".into(), origine: [0.0; 3], cles: vec![] }).unwrap().crees[0] else { panic!() };
     assert!(s.executer(Commande::FondreInstance { entite: autre, vmf }).is_err());
 }
+
+#[test]
+fn parametres_instance_defauts_et_materiaux() {
+    // une instance avec func_instance_parms (défauts) et un matériau $mat / $mat_top
+    let mut inst_doc = Session::nouvelle();
+    inst_doc.executer(Commande::CreerBloc { min: [0.0; 3], max: [64.0; 3], materiau: "$mat_top".into(), classe: None }).unwrap();
+    inst_doc
+        .executer(Commande::CreerEntite {
+            classe: "func_instance_parms".into(),
+            origine: [0.0; 3],
+            cles: vec![("parm1".into(), "$mat string dev/dev_measuregeneric01".into()), ("parm2".into(), "$mat_top string brick/brickwall001a".into()), ("parm3".into(), "$skin integer 2".into())],
+        })
+        .unwrap();
+    inst_doc.executer(Commande::CreerEntite { classe: "prop_static".into(), origine: [0.0, 0.0, 64.0], cles: vec![("skin".into(), "$skin".into())] }).unwrap();
+    let vmf = String::from_utf8(inst_doc.doc().ecrire()).unwrap();
+
+    let mut s = Session::nouvelle();
+    let cles = vec![("file".into(), "a.vmf".into()), ("replace01".into(), "$mat concrete/floor".into())];
+    let Ref::Entite(id) = s.executer(Commande::CreerEntite { classe: "func_instance".into(), origine: [0.0; 3], cles }).unwrap().crees[0] else { panic!() };
+    s.executer(Commande::FondreInstance { entite: id, vmf }).unwrap();
+    // $mat_top ne doit pas être mordu par $mat, et garde son défaut de func_instance_parms
+    let (_, sol) = s.doc().tous_les_solides().next().unwrap();
+    assert_eq!(sol.faces[0].materiau, "brick/brickwall001a");
+    let prop = s.doc().entites().find(|e| e.classe() == "prop_static").unwrap();
+    assert_eq!(prop.get("skin"), Some("2"));
+}

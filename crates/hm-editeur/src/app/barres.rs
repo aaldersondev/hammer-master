@@ -373,7 +373,10 @@ impl Editeur {
                 }
                 let mut actif = c.actif;
                 if ui.add_enabled(!c.liste.is_empty(), egui::Checkbox::new(&mut actif, crate::langue::t("Cordon actif"))).changed() {
-                    self.executer(Commande::Cordons { actif, liste: c.liste });
+                    self.executer(Commande::Cordons { actif, liste: c.liste.clone() });
+                }
+                if ui.add_enabled(!c.liste.is_empty(), egui::Checkbox::new(&mut self.editer_cordon, crate::langue::t("Modifier le cordon (poignées 2D)"))).changed() {
+                    ui.close();
                 }
             });
             ui.menu_button(crate::langue::t("Affichage"), |ui| {
@@ -470,6 +473,7 @@ impl Editeur {
                 ui.separator();
                 self.entree(ui, "Tools_Create_Prefab");
                 self.entree(ui, "Tools_Propper_HM");
+                self.entree(ui, "Tools_Physics_HM");
                 ui.separator();
                 for id in ["Palette_Commandes", "Tools_Keybinds", "Tools_Options"] {
                     self.entree(ui, id);
@@ -659,6 +663,9 @@ impl Editeur {
         }
         if p("Tools_Propper_HM") && !sel.is_empty() {
             self.ouvrir_propper();
+        }
+        if p("Tools_Physics_HM") {
+            self.ouvrir_physique();
         }
         if p("Tools_Polygon") {
             self.outil = Outil::Polygone;

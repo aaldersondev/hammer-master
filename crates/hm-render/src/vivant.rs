@@ -9,7 +9,7 @@ use hm_assets::material::MasqueEnvmap;
 use hm_assets::{load_material, load_texture, Material, PixelFormat, Tool, Vfs};
 use wgpu::util::DeviceExt;
 
-use crate::{pipe_index, srgb_to_linear, Globals, Instance, MVertex, MatU, Pass, Renderer, View, COLOR_FORMAT, DEPTH_FORMAT, F_ALPHATEST, F_BLEND, F_ENV_ALPHA_2, F_ENV_ALPHA_BASE, F_ENV_COULEUR_2, F_FLAT, F_SELFILLUM, F_TEX_ALPHA, F_UNLIT, ID_FORMAT};
+use crate::{pipe_index, srgb_to_linear, Globals, Instance, MVertex, MatU, Pass, Renderer, View, COLOR_FORMAT, DEPTH_FORMAT, F_ALPHATEST, F_BLEND, F_EAU_NORMALE, F_ENV_ALPHA_2, F_ENV_ALPHA_BASE, F_ENV_COULEUR_2, F_FLAT, F_SELFILLUM, F_TEX_ALPHA, F_UNLIT, ID_FORMAT};
 
 /// Comment dessiner une vue.
 #[derive(Clone, Copy, Debug, Default)]
@@ -110,6 +110,89 @@ pub struct Pose {
     pub ombre: bool,
 }
 
+const BLOC_DIFF: usize = 16 * 1024;
+
+#[derive(Default)]
+struct EtatTampon {
+    cap: u64,
+    /// Empreinte 128-bit et longueur de chaque bloc de `BLOC_DIFF` octets déjà présent dans le tampon GPU.
+    blocs: Vec<(u64, u64, u32)>,
+}
+
+fn empreinte_bloc(donnees: &[u8]) -> (u64, u64, u32) {
+    let (mut h1, mut h2): (u64, u64) = (0xcbf29ce484222325, 0x84222325cbf29ce4);
+    let mut chunks = donnees.chunks_exact(8);
+    for c in chunks.by_ref() {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h1 = (h1 ^ w).wrapping_mul(0x100000001b3);
+        h2 = (h2.rotate_left(13) ^ w.wrapping_mul(0x9e3779b97f4a7c15)).wrapping_mul(0xbf58476d1ce4e5b9);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut b = [0u8; 8];
+        b[..rem.len()].copy_from_slice(rem);
+        let w = u64::from_le_bytes(b);
+        h1 = (h1 ^ w).wrapping_mul(0x100000001b3);
+        h2 = (h2.rotate_left(13) ^ w.wrapping_mul(0x9e3779b97f4a7c15)).wrapping_mul(0xbf58476d1ce4e5b9);
+    }
+    (h1, h2, donnees.len() as u32)
+}
+
+fn creer_tampon(r: &Renderer, label: &str, usage: wgpu::BufferUsages, donnees: &[u8]) -> (wgpu::Buffer, EtatTampon) {
+    let cap = (((donnees.len() as u64).saturating_mul(5) / 4).max(4096) + 4095) & !4095;
+    let buf = r.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: cap,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    r.gpu.queue.write_buffer(&buf, 0, donnees);
+    let blocs = donnees.chunks(BLOC_DIFF).map(empreinte_bloc).collect();
+    (buf, EtatTampon { cap, blocs })
+}
+
+/// Met à jour un tampon GPU persistant : réalloue seulement s'il grandit au-delà de sa capacité,
+/// sinon n'envoie via `queue.write_buffer` que les plages de blocs de 16 Ko qui ont changé.
+fn maj_tampon(r: &Renderer, buf: &mut wgpu::Buffer, etat: &mut EtatTampon, label: &str, usage: wgpu::BufferUsages, donnees: &[u8]) -> usize {
+    if donnees.len() as u64 > etat.cap {
+        let (nb, ne) = creer_tampon(r, label, usage, donnees);
+        *buf = nb;
+        *etat = ne;
+        return donnees.len();
+    }
+    let n_blocs = donnees.len().div_ceil(BLOC_DIFF);
+    let mut envoyes = 0usize;
+    let mut plage: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < n_blocs {
+        let start = i * BLOC_DIFF;
+        let end = (start + BLOC_DIFF).min(donnees.len());
+        let sig = empreinte_bloc(&donnees[start..end]);
+        let change = etat.blocs.get(i) != Some(&sig);
+        if change {
+            if i < etat.blocs.len() {
+                etat.blocs[i] = sig;
+            } else {
+                etat.blocs.push(sig);
+            }
+            plage = Some(match plage {
+                Some((a, _)) => (a, end),
+                None => (start, end),
+            });
+        } else if let Some((a, b)) = plage.take() {
+            r.gpu.queue.write_buffer(buf, a as u64, &donnees[a..b]);
+            envoyes += b - a;
+        }
+        i += 1;
+    }
+    if let Some((a, b)) = plage {
+        r.gpu.queue.write_buffer(buf, a as u64, &donnees[a..b]);
+        envoyes += b - a;
+    }
+    etat.blocs.truncate(n_blocs);
+    envoyes
+}
+
 /// La géométrie de la map sur la carte graphique.
 pub struct MondeGpu {
     pub(crate) world_vb: wgpu::Buffer,
@@ -120,6 +203,12 @@ pub struct MondeGpu {
     /// Les triangles du monde qui font de l'ombre (indices dans `world_vb`).
     pub(crate) ombre_ib: wgpu::Buffer,
     pub(crate) ombre_n: u32,
+    etats: [EtatTampon; 4],
+    scratch_indices: Vec<u32>,
+    scratch_ombres: Vec<u32>,
+    scratch_inst: Vec<Instance>,
+    /// Nombre d'octets réellement transférés au GPU lors de la dernière mise à jour.
+    pub dernier_envoi_octets: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -213,7 +302,7 @@ impl Bibliotheque {
             outils_reels: false,
             cubemap: None,
         };
-        b.alerte = b.groupe(r, MatU { color: [1.0, 0.05, 0.05, 1.0], flags: F_FLAT | F_UNLIT, alpha_ref: 0.5, reflet: 0.0, pad: 0.0, envmap: [0.0; 4] }, None, (Pass::Opaque, true));
+        b.alerte = b.groupe(r, MatU::simple([1.0, 0.05, 0.05, 1.0], F_FLAT | F_UNLIT), None, (Pass::Opaque, true));
         b
     }
 
@@ -255,15 +344,25 @@ impl Bibliotheque {
     }
 
     fn texture(&mut self, r: &Renderer, vfs: &Vfs, nom: &str) -> Option<(u32, u32)> {
-        if !self.textures.contains_key(nom) {
+        self.texture_opt(r, vfs, nom, true).map(|(_, w, h)| (w, h))
+    }
+
+    fn texture_opt(&mut self, r: &Renderer, vfs: &Vfs, nom: &str, srgb: bool) -> Option<(wgpu::Texture, u32, u32)> {
+        let cle = if srgb { nom.to_string() } else { format!("#lin:{nom}") };
+        if !self.textures.contains_key(&cle) {
             let t = load_texture(vfs, nom, 1024).map(|t| {
                 let bc_ok = r.gpu.bc || t.format == PixelFormat::Rgba8;
-                let format = match (t.format, bc_ok) {
-                    (_, false) => wgpu::TextureFormat::Rgba8UnormSrgb,
-                    (PixelFormat::Bc1, true) => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
-                    (PixelFormat::Bc2, true) => wgpu::TextureFormat::Bc2RgbaUnormSrgb,
-                    (PixelFormat::Bc3, true) => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
-                    (PixelFormat::Rgba8, true) => wgpu::TextureFormat::Rgba8UnormSrgb,
+                let format = match (t.format, bc_ok, srgb) {
+                    (_, false, true) => wgpu::TextureFormat::Rgba8UnormSrgb,
+                    (_, false, false) => wgpu::TextureFormat::Rgba8Unorm,
+                    (PixelFormat::Bc1, true, true) => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+                    (PixelFormat::Bc2, true, true) => wgpu::TextureFormat::Bc2RgbaUnormSrgb,
+                    (PixelFormat::Bc3, true, true) => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+                    (PixelFormat::Rgba8, true, true) => wgpu::TextureFormat::Rgba8UnormSrgb,
+                    (PixelFormat::Bc1, true, false) => wgpu::TextureFormat::Bc1RgbaUnorm,
+                    (PixelFormat::Bc2, true, false) => wgpu::TextureFormat::Bc2RgbaUnorm,
+                    (PixelFormat::Bc3, true, false) => wgpu::TextureFormat::Bc3RgbaUnorm,
+                    (PixelFormat::Rgba8, true, false) => wgpu::TextureFormat::Rgba8Unorm,
                 };
                 let (w, h, mips) = if bc_ok { (t.width, t.height, t.mips.clone()) } else { (1, 1, vec![vec![160, 160, 160, 255]]) };
                 let tex = r.gpu.device.create_texture_with_data(
@@ -283,9 +382,9 @@ impl Bibliotheque {
                 );
                 (tex, t.full_width, t.full_height)
             });
-            self.textures.insert(nom.to_string(), t);
+            self.textures.insert(cle.clone(), t);
         }
-        self.textures[nom].as_ref().map(|t| (t.1, t.2))
+        self.textures[&cle].clone()
     }
 
     /// Le matériau, chargé à la première demande.
@@ -295,18 +394,27 @@ impl Bibliotheque {
             return *i;
         }
         let m: Material = load_material(vfs, &cle);
-        let taille = m.base.as_deref().and_then(|b| self.texture(r, vfs, b));
+        let taille_base = m.base.as_deref().and_then(|b| self.texture(r, vfs, b));
         let tex = m.base.as_deref().and_then(|b| self.textures.get(b)).and_then(|t| t.as_ref()).map(|t| t.0.clone());
-        // seconde texture : `$basetexture2` (mélange), sinon le masque du reflet
+        // seconde texture : `$basetexture2` (mélange), sinon `$normalmap` linéaire de l'eau, sinon masque d'envmap
+        let eau_norm = m.normal_eau.as_deref().filter(|_| m.base2.is_none());
         let masque = match m.envmap.as_ref().map(|e| &e.masque) {
-            Some(MasqueEnvmap::AlphaNormales(t)) | Some(MasqueEnvmap::Texture(t)) if m.base2.is_none() => Some(t.clone()),
+            Some(MasqueEnvmap::AlphaNormales(t)) | Some(MasqueEnvmap::Texture(t)) if m.base2.is_none() && eau_norm.is_none() => Some(t.clone()),
             _ => None,
         };
-        let nom2 = m.base2.clone().or(masque);
-        if let Some(b2) = nom2.as_deref() {
-            self.texture(r, vfs, b2);
-        }
-        let tex2 = nom2.as_deref().and_then(|b| self.textures.get(b)).and_then(|t| t.as_ref()).map(|t| t.0.clone());
+        let (tex2, taille_norm, a_norm_eau) = if let Some(b2) = m.base2.as_deref() {
+            (self.texture_opt(r, vfs, b2, true).map(|t| t.0), None, false)
+        } else if let Some(n) = eau_norm {
+            match self.texture_opt(r, vfs, n, false) {
+                Some((t, w, h)) => (Some(t), Some((w, h)), true),
+                None => (None, None, false),
+            }
+        } else if let Some(b2) = masque.as_deref() {
+            (self.texture_opt(r, vfs, b2, true).map(|t| t.0), None, false)
+        } else {
+            (None, None, false)
+        };
+        let taille = taille_base.or(taille_norm);
         let (u, passe) = if let Some(tool) = m.tool.filter(|_| !self.outils_reels || tex.is_none()) {
             let c = match tool {
                 Tool::Nodraw => [0.90, 0.80, 0.20, 0.22],
@@ -318,9 +426,9 @@ impl Bibliotheque {
                 Tool::Invisible => [0.50, 0.50, 0.95, 0.30],
                 Tool::Other => [0.70, 0.70, 0.70, 0.30],
             };
-            (MatU { color: c, flags: F_FLAT | F_UNLIT, alpha_ref: 0.5, reflet: 0.0, pad: 0.0, envmap: [0.0; 4] }, (Pass::Tools, true))
+            (MatU::simple(c, F_FLAT | F_UNLIT), (Pass::Tools, true))
         } else if !m.found {
-            (MatU { color: [1.0, 0.0, 1.0, 1.0], flags: F_FLAT | F_UNLIT, alpha_ref: 0.5, reflet: 0.0, pad: 0.0, envmap: [0.0; 4] }, (Pass::Opaque, true))
+            (MatU::simple([1.0, 0.0, 1.0, 1.0], F_FLAT | F_UNLIT), (Pass::Opaque, true))
         } else {
             let mut flags = 0;
             if tex.is_none() {
@@ -341,23 +449,44 @@ impl Bibliotheque {
             if tex.is_some() && tex2.is_some() && m.base2.is_some() {
                 flags |= F_BLEND;
             }
+            if a_norm_eau {
+                flags |= F_EAU_NORMALE;
+            }
             // reflet de la cubemap par défaut du jeu, comme un éditeur sans cubemap compilée
             let mut envmap = [0.0; 4];
+            let mut env_params = [0.0, 1.0, 0.0, 0.0];
             if let Some(e) = m.envmap.as_ref().filter(|_| self.cubemap(r, vfs)) {
                 envmap = [e.teinte[0], e.teinte[1], e.teinte[2], if m.shader.starts_with("water") { 2.0 } else { 1.0 }];
-                flags |= match &e.masque {
-                    MasqueEnvmap::AlphaBase => F_ENV_ALPHA_BASE,
-                    MasqueEnvmap::AlphaNormales(_) if tex2.is_some() && m.base2.is_none() => F_ENV_ALPHA_2,
-                    MasqueEnvmap::Texture(_) if tex2.is_some() && m.base2.is_none() => F_ENV_COULEUR_2,
-                    _ => 0,
-                };
+                env_params = [e.contraste, e.saturation, 0.0, 0.0];
+                if !a_norm_eau {
+                    flags |= match &e.masque {
+                        MasqueEnvmap::AlphaBase => F_ENV_ALPHA_BASE,
+                        MasqueEnvmap::AlphaNormales(_) if tex2.is_some() && m.base2.is_none() => F_ENV_ALPHA_2,
+                        MasqueEnvmap::Texture(_) if tex2.is_some() && m.base2.is_none() => F_ENV_COULEUR_2,
+                        _ => 0,
+                    };
+                }
             }
             let mut color = [m.color[0], m.color[1], m.color[2], m.alpha];
             if tex.is_none() && m.base.is_some() {
                 color = [0.55, 0.55, 0.58, m.alpha];
             }
             let pass = if m.additive { Pass::Additive } else if m.translucent || m.alpha < 0.999 { Pass::Blend } else { Pass::Opaque };
-            (MatU { color, flags, alpha_ref: m.alpha_ref, reflet: m.reflet, pad: 0.0, envmap }, (pass, !m.nocull))
+            let xf = m.base2_transform;
+            (
+                MatU {
+                    color,
+                    flags,
+                    alpha_ref: m.alpha_ref,
+                    reflet: m.reflet,
+                    pad: 0.0,
+                    envmap,
+                    env_params,
+                    xform2_u: [xf[0], xf[1], xf[2], 0.0],
+                    xform2_v: [xf[3], xf[4], xf[5], 0.0],
+                },
+                (pass, !m.nocull),
+            )
         };
         let indice = self.groupe_avec(r, u, tex.as_ref(), tex2.as_ref(), passe, cle.starts_with("skybox/"));
         self.est_ciel[indice as usize] = m.tool == Some(Tool::Sky);
@@ -425,7 +554,7 @@ impl Bibliotheque {
         let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
         // une couleur translucide (calques) se mélange et se voit des deux côtés
         let passe = if rgba[3] < 255 { (Pass::Blend, false) } else { (Pass::Opaque, true) };
-        let indice = self.groupe(r, MatU { color: [lin(c[0]), lin(c[1]), lin(c[2]), c[3]], flags: F_FLAT, alpha_ref: 0.5, reflet: 0.0, pad: 0.0, envmap: [0.0; 4] }, None, passe);
+        let indice = self.groupe(r, MatU::simple([lin(c[0]), lin(c[1]), lin(c[2]), c[3]], F_FLAT), None, passe);
         self.materiaux.insert(cle, InfoMateriau { indice, taille: (1, 1), outil: None, trouve: true, eau: false, decalscale: 1.0 });
         indice
     }
@@ -446,11 +575,27 @@ impl Bibliotheque {
 
     /// Envoie la géométrie de la map : triangles du monde par lot, modèles posés.
     pub fn monde(&mut self, r: &Renderer, sommets: &[WVertex], lots: &[LotMonde], poses: &[Pose]) -> MondeGpu {
+        self.mettre_a_jour_monde(r, None, sommets, lots, poses)
+    }
+
+    /// Met à jour la géométrie sur la carte graphique en réutilisant les tampons persistants de `prev` quand ils
+    /// suffisent (seuls les blocs de 16 Ko modifiés sont renvoyés par `queue.write_buffer`).
+    pub fn mettre_a_jour_monde(&mut self, r: &Renderer, prev: Option<MondeGpu>, sommets: &[WVertex], lots: &[LotMonde], poses: &[Pose]) -> MondeGpu {
         self.envoyer_modeles(r);
-        let d = &r.gpu.device;
-        let mut draws = Vec::new();
-        let mut indices: Vec<u32> = Vec::with_capacity(lots.iter().map(|l| l.indices.len()).sum());
-        let mut ombres: Vec<u32> = Vec::new();
+        let (mut draws, mut indices, mut ombres, mut inst, mut existant) = match prev {
+            Some(mut m) => {
+                m.draws.clear();
+                m.scratch_indices.clear();
+                m.scratch_ombres.clear();
+                m.scratch_inst.clear();
+                (m.draws, m.scratch_indices, m.scratch_ombres, m.scratch_inst, Some((m.world_vb, m.world_ib, m.ombre_ib, m.instances, m.etats)))
+            }
+            None => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None),
+        };
+        let total_idx: usize = lots.iter().map(|l| l.indices.len()).sum();
+        if indices.capacity() < total_idx {
+            indices.reserve(total_idx - indices.len());
+        }
         for l in lots {
             let (mut pass, cull) = self.passes[l.materiau as usize];
             // les surfaces translucides et additives ne font pas d'ombre dans vrad
@@ -464,26 +609,28 @@ impl Bibliotheque {
             indices.extend_from_slice(&l.indices);
         }
         let vide = [WVertex::zeroed()];
-        let world_vb = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("monde"), contents: bytemuck::cast_slice(if sommets.is_empty() { &vide[..] } else { sommets }), usage: wgpu::BufferUsages::VERTEX });
+        let vb_octets: &[u8] = bytemuck::cast_slice(if sommets.is_empty() { &vide[..] } else { sommets });
         if indices.is_empty() {
             indices.push(0);
         }
-        let world_ib = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("monde"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX });
+        let ib_octets: &[u8] = bytemuck::cast_slice(&indices);
         let ombre_n = ombres.len() as u32;
         if ombres.is_empty() {
             ombres.push(0);
         }
-        let ombre_ib = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ombres"), contents: bytemuck::cast_slice(&ombres), usage: wgpu::BufferUsages::INDEX });
-        // modèles posés, groupés par (modèle, skin)
+        let ombre_octets: &[u8] = bytemuck::cast_slice(&ombres);
+        // modèles posés, groupés par (modèle, skin) ; clés mises en cache une fois par pose
+        let cles: Vec<(String, u32)> = poses.iter().map(|p| (cle_modele(&p.modele, p.corps), p.skin)).collect();
         let mut ordre: Vec<usize> = (0..poses.len()).collect();
-        let cle = |p: &Pose| (cle_modele(&p.modele, p.corps), p.skin);
-        ordre.sort_by_key(|&i| cle(&poses[i]));
-        let mut inst: Vec<Instance> = Vec::with_capacity(poses.len().max(1));
+        ordre.sort_by(|&a, &b| cles[a].cmp(&cles[b]));
+        if inst.capacity() < poses.len().max(1) {
+            inst.reserve(poses.len().max(1) - inst.len());
+        }
         let mut k = 0;
         while k < ordre.len() {
-            let c0 = cle(&poses[ordre[k]]);
+            let c0 = &cles[ordre[k]];
             let start = inst.len() as u32;
-            while k < ordre.len() && cle(&poses[ordre[k]]) == c0 {
+            while k < ordre.len() && &cles[ordre[k]] == c0 {
                 let p = &poses[ordre[k]];
                 let mut m = p.transform;
                 if self.modeles.get(&c0.0).map_or(true, |x| x.is_none()) {
@@ -508,8 +655,24 @@ impl Bibliotheque {
         if inst.is_empty() {
             inst.push(Instance::zeroed());
         }
-        let instances = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("instances"), contents: bytemuck::cast_slice(&inst), usage: wgpu::BufferUsages::VERTEX });
-        MondeGpu { world_vb, world_ib, instances, draws, ombre_ib, ombre_n }
+        let inst_octets: &[u8] = bytemuck::cast_slice(&inst);
+
+        let (world_vb, world_ib, ombre_ib, instances, etats, dernier_envoi_octets) = if let Some((mut wb, mut wi, mut oi, mut ib, mut etats)) = existant.take() {
+            let mut env = 0;
+            env += maj_tampon(r, &mut wb, &mut etats[0], "monde", wgpu::BufferUsages::VERTEX, vb_octets);
+            env += maj_tampon(r, &mut wi, &mut etats[1], "monde", wgpu::BufferUsages::INDEX, ib_octets);
+            env += maj_tampon(r, &mut oi, &mut etats[2], "ombres", wgpu::BufferUsages::INDEX, ombre_octets);
+            env += maj_tampon(r, &mut ib, &mut etats[3], "instances", wgpu::BufferUsages::VERTEX, inst_octets);
+            (wb, wi, oi, ib, etats, env)
+        } else {
+            let (wb, e0) = creer_tampon(r, "monde", wgpu::BufferUsages::VERTEX, vb_octets);
+            let (wi, e1) = creer_tampon(r, "monde", wgpu::BufferUsages::INDEX, ib_octets);
+            let (oi, e2) = creer_tampon(r, "ombres", wgpu::BufferUsages::INDEX, ombre_octets);
+            let (ib, e3) = creer_tampon(r, "instances", wgpu::BufferUsages::VERTEX, inst_octets);
+            let env = vb_octets.len() + ib_octets.len() + ombre_octets.len() + inst_octets.len();
+            (wb, wi, oi, ib, [e0, e1, e2, e3], env)
+        };
+        MondeGpu { world_vb, world_ib, instances, draws, ombre_ib, ombre_n, etats, scratch_indices: indices, scratch_ombres: ombres, scratch_inst: inst, dernier_envoi_octets }
     }
 }
 

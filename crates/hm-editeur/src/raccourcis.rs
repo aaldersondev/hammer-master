@@ -194,6 +194,7 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("Tools_Polygon", "Outil polygone (contour dans une vue 2D, Entrée)", &["SHIFT+KEY_N"]),
     // pas « Tools_Propper » : Hammer++ le met sur Ctrl+Maj+P, la palette de commandes ici
     ("Tools_Propper_HM", "Propper++ : la sélection en modèle…", &["CONTROL+ALT+KEY_P"]),
+    ("Tools_Physics_HM", "Simulation physique…", &[]),
     ("Tools_Vertex_Scale", "Sommets choisis à l'échelle…", &["ALT+KEY_E"]),
     ("Tools_Toggle_Gizmo_Orientation", "Manipulateur 3D dans le repère de l'entité", &["KEY_J"]),
     ("Tools_Toggle_Pivot", "Tourner autour de l'origine de l'entité", &["CONTROL+KEY_P"]),

@@ -129,5 +129,99 @@ fn refus() {
     let e = s.executer(Commande::CreerDisp { faces: vec![RefFace { solide: id, face: tri }], puissance: 2 }).unwrap_err();
     assert!(e.contains("quatre côtés"), "{e}");
     assert!(s.doc().ecrire() == avant2);
+    // subdivision : refusée sur une face, sur deux faces sans bord commun, ou sur une face non-displacement
+    assert!(s.executer(Commande::SubdiviserDisp { faces: vec![rf] }).is_err());
+    let b = sol(&mut s, 1024.0);
+    s.executer(Commande::CreerDisp { faces: vec![rf, b], puissance: 2 }).unwrap();
+    let avant3 = s.doc().ecrire();
+    assert!(s.executer(Commande::SubdiviserDisp { faces: vec![rf, b] }).is_err());
+    assert!(s.doc().ecrire() == avant3);
     let _ = avant;
+}
+
+#[test]
+fn subdiviser_cube_en_sphere() {
+    let mut s = Session::nouvelle();
+    let id = match s.executer(Commande::CreerBloc { min: [-128.0; 3], max: [128.0; 3], materiau: "NATURE/BLENDGRASSGRAVEL001A".into(), classe: None }).unwrap().crees[0] {
+        Ref::Solide(i) => i,
+        _ => unreachable!(),
+    };
+    let faces: Vec<RefFace> = s.doc().solide(id).unwrap().faces.iter().map(|f| RefFace { solide: id, face: f.id }).collect();
+    assert_eq!(faces.len(), 6);
+    s.executer(Commande::CreerDisp { faces: faces.clone(), puissance: 3 }).unwrap();
+    let r = faire(&mut s, Commande::SubdiviserDisp { faces: faces.clone() });
+    assert_eq!(r.message, "6 displacement(s) subdivisé(s)");
+
+    // tous les points des 6 faces forment une sphère arrondie centrée à l'origine, avec des normales sortantes
+    let mut r_min = f64::MAX;
+    let mut r_max = 0.0f64;
+    for &rf in &faces {
+        let f = s.doc().solide(rf.solide).unwrap().faces.iter().find(|x| x.id == rf.face).unwrap().clone();
+        let d = Disp::lire(f.disp.as_ref().unwrap()).unwrap();
+        assert!(d.subdiv);
+        let poly = polygone(s.doc(), rf).unwrap();
+        let (_, pts) = d.points(&poly, f.normale()).unwrap();
+        // accord avec le rendu (hm-geom)
+        let mut w = hm_doc::kv::Ecrivain::new(hm_doc::kv::Format { crlf: false, latin1: false });
+        w.bloc(f.disp.as_ref().unwrap(), 0);
+        let vmf = hm_vmf::Vmf::parse(w.out).unwrap();
+        let g = hm_geom::build_displacement(vmf.root.children.first().unwrap(), &poly, f.normale()).unwrap();
+        assert!(g.points.iter().zip(&pts).all(|(a, b)| (*a - *b).length() < 1e-3));
+        for (p, no) in pts.iter().zip(&d.normales_decalage) {
+            let rad = p.length();
+            r_min = r_min.min(rad);
+            r_max = r_max.max(rad);
+            assert!(p.normalize().dot(*no) > 0.97, "normale non sortante : p={p:?} n={no:?}");
+        }
+    }
+    // les coins du cube étaient à 128*sqrt(3) ≈ 221.7 : après Catmull-Clark, la sphère reste autour de ~95..105
+    assert!(r_min > 85.0 && r_max < 115.0 && (r_max - r_min) < 15.0, "rayons r_min={r_min} r_max={r_max}");
+
+    // sculpter sur une face subdivisée suit sa normale de subdivision (pousse radialement vers l'extérieur)
+    let p_avant = points(&s, faces[0]);
+    let coin_avant = p_avant[0];
+    faire(&mut s, Commande::PeindreDisp { faces: Some(vec![faces[0]]), centre: coin_avant.to_array(), rayon: 64.0, pinceau: Pinceau::Relever { hauteur: 20.0 } });
+    let coin_apres = points(&s, faces[0])[0];
+    let delta = coin_apres - coin_avant;
+    assert!((delta.length() - 20.0).abs() < 0.1, "delta={delta:?}");
+    assert!(delta.normalize().dot(coin_avant.normalize()) > 0.97, "doit pousser selon la normale subdivisée : {delta:?}");
+}
+
+#[test]
+fn subdiviser_coin_en_l_et_puissances_mixtes() {
+    let mut s = Session::nouvelle();
+    // deux faces à 90° d'un même bloc : dessus (z = 128, puissance 2) et face +X (x = 128, puissance 3)
+    let id = match s.executer(Commande::CreerBloc { min: [0.0; 3], max: [128.0; 3], materiau: "NATURE/BLENDGRASSGRAVEL001A".into(), classe: None }).unwrap().crees[0] {
+        Ref::Solide(i) => i,
+        _ => unreachable!(),
+    };
+    let dessus = RefFace { solide: id, face: s.doc().solide(id).unwrap().faces.iter().find(|f| f.normale().z > 0.99).unwrap().id };
+    let cote = RefFace { solide: id, face: s.doc().solide(id).unwrap().faces.iter().find(|f| f.normale().x > 0.99).unwrap().id };
+    s.executer(Commande::CreerDisp { faces: vec![dessus], puissance: 2 }).unwrap();
+    s.executer(Commande::CreerDisp { faces: vec![cote], puissance: 3 }).unwrap();
+    let r = faire(&mut s, Commande::SubdiviserDisp { faces: vec![dessus, cote] });
+    assert_eq!(r.message, "2 displacement(s) subdivisé(s)");
+
+    let p_dessus = points(&s, dessus);
+    let p_cote = points(&s, cote);
+    // les quatre coins ouverts (x=0,z=128 et x=128,z=0) restent figés sur les coins de la brosse
+    for c in [DVec3::new(0.0, 0.0, 128.0), DVec3::new(0.0, 128.0, 128.0)] {
+        assert!(p_dessus.iter().any(|p| (*p - c).length() < 1e-3), "coin ouvert {c:?} déplacé");
+    }
+    for c in [DVec3::new(128.0, 0.0, 0.0), DVec3::new(128.0, 128.0, 0.0)] {
+        assert!(p_cote.iter().any(|p| (*p - c).length() < 1e-3), "coin ouvert {c:?} déplacé");
+    }
+    // l'arête commune (x=128, z=128 à l'origine) s'arrondit vers l'intérieur (x < 120 et z < 120)
+    let bord_dessus: Vec<DVec3> = {
+        let f = s.doc().solide(dessus.solide).unwrap().faces.iter().find(|x| x.id == dessus.face).unwrap();
+        let d = Disp::lire(f.disp.as_ref().unwrap()).unwrap();
+        let (plat, monde) = d.points(&polygone(s.doc(), dessus).unwrap(), f.normale()).unwrap();
+        plat.iter().zip(&monde).filter(|(pl, _)| (pl.x - 128.0).abs() < 1e-3 && (pl.z - 128.0).abs() < 1e-3).map(|(_, m)| *m).collect()
+    };
+    assert_eq!(bord_dessus.len(), 5);
+    assert!(bord_dessus.iter().all(|p| p.x < 120.0 && p.z < 120.0), "arête non arrondie : {bord_dessus:?}");
+    // chaque point du bord de puissance 2 coïncide exactement avec un point du bord de puissance 3 (zéro fente)
+    for p in &bord_dessus {
+        assert!(p_cote.iter().any(|q| (*q - *p).length() < 1e-3), "fente entre puissances 2 et 3 en {p:?}");
+    }
 }

@@ -205,6 +205,9 @@ pub fn regles(doc: &Document, vfs: &hm_assets::Vfs, chemin: Option<&Path>, log: 
                     message = hm_langue::tr!("{message} ; remplacement proposé : {n}", "{message}; suggested replacement: {n}");
                     correction = Some(Commande::RemplacerMateriau { ancien: c.materiau.clone(), nouveau: n, objets: None });
                 }
+            } else if c.regle == "asset.envmap_sans_cubemap" {
+                let origine = [((c.min[0] + c.max[0]) * 0.5) as f64, ((c.min[1] + c.max[1]) * 0.5) as f64, (c.max[2] + 64.0) as f64];
+                correction = Some(Commande::CreerEntite { classe: "env_cubemap".into(), origine, cles: Vec::new() });
             }
             let id = c.vmf_id;
             let objet = if doc.entite(id).is_some() {

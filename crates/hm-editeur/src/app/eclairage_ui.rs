@@ -14,8 +14,8 @@ pub struct EtatEclairage {
     pub ombres: bool,
     /// Lumière ajoutée partout, en part de blanc : les rebonds que l'aperçu ne calcule pas.
     pub ajout: f32,
-    /// Lumières de la map lues pour cette version du document : (version, lumières, soleil, ciel).
-    cache: Option<(u64, Vec<LumiereRendu>, Option<(Vec3, Vec3)>, Vec3)>,
+    /// Lumières de la map lues pour cette version du document : (version, lumières, soleil, étalement, ciel).
+    cache: Option<(u64, Vec<LumiereRendu>, Option<(Vec3, Vec3)>, f32, Vec3)>,
     /// Position de la caméra et version du document au dernier tri.
     tri: Option<(Vec3, u64)>,
     ordre: Vec<LumiereRendu>,
@@ -49,8 +49,9 @@ impl Editeur {
                 })
                 .collect();
             let s = soleil.map(|s| (s.direction.as_vec3(), s.couleur.as_vec3()));
+            let etal = soleil.map_or(0.0, |s| s.etalement as f32);
             let ciel = soleil.map_or(Vec3::ZERO, |s| s.ambiance.as_vec3());
-            self.eclairage.cache = Some((v, conv, s, ciel));
+            self.eclairage.cache = Some((v, conv, s, etal, ciel));
             self.eclairage.tri = None;
         }
         // les plus proches de la caméra d'abord (elles ont les ombres) ; l'ordre n'est refait qu'après un vrai
@@ -64,7 +65,18 @@ impl Editeur {
         }
         let c = self.eclairage.cache.as_ref().unwrap();
         let (min, max) = self.geo.as_ref().map_or((Vec3::splat(-512.0), Vec3::splat(512.0)), |g| (g.min, g.max));
-        Some(Eclairage { lumieres: self.eclairage.ordre.clone(), soleil: c.2, ciel: c.3, ajout: Vec3::splat(self.eclairage.ajout), ombres: self.eclairage.ombres, bornes: (min, max) })
+        // centre de la carte d'ombre du soleil calé sur un pas de 256 u autour de la caméra (évite de la refaire à chaque image)
+        let centre_soleil = Some((cam / 256.0).round() * 256.0);
+        Some(Eclairage {
+            lumieres: self.eclairage.ordre.clone(),
+            soleil: c.2,
+            etalement_soleil: c.3,
+            centre_soleil,
+            ciel: c.4,
+            ajout: Vec3::splat(self.eclairage.ajout),
+            ombres: self.eclairage.ombres,
+            bornes: (min, max),
+        })
     }
 
     /// Le texte de la barre d'état quand l'aperçu est actif.

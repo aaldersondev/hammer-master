@@ -27,6 +27,12 @@ pub enum Geste {
     Fleche { axe: usize, vecteur: Vec3, depart: Pos2, delta: f32 },
     /// Tracer un bloc avec l'outil bloc.
     Bloc { vue: usize, debut: Vec2, fin: Vec2 },
+    /// Tirer une poignée de taille d'une boîte de cordon.
+    TailleCordon { cordon: usize, boite_idx: usize, cote: [i8; 2], boite0: (Vec3, Vec3), boite: (Vec3, Vec3) },
+    /// Déplacer une boîte de cordon dans une vue 2D.
+    DeplacerCordon { cordon: usize, boite_idx: usize, debut: Vec2, boite0: (Vec3, Vec3), boite: (Vec3, Vec3) },
+    /// Déplacer l'un des quatre coins (`uv0`…`uv3`) d'un `info_overlay` dans la vue 3D.
+    CoinOverlay { entite: u64, coin: usize, uv0: DVec3, uv: DVec3 },
 }
 
 impl Geste {
@@ -106,6 +112,16 @@ pub fn tirer(boite0: (Vec3, Vec3), g: Genre, cote: [i8; 2], w: Vec2, pas: f32, a
     (lo, hi)
 }
 
+/// Déplace une boîte dans le plan d'une vue 2D (aimantée sur la grille si `aimant`).
+pub fn deplacer_boite(boite0: (Vec3, Vec3), g: Genre, debut: Vec2, w: Vec2, pas: f32, aimant: bool) -> (Vec3, Vec3) {
+    let (a, b, _) = g.axes();
+    let d = w - debut;
+    let mut delta = Vec3::ZERO;
+    delta[a] = aimanter(d.x, pas, aimant);
+    delta[b] = aimanter(d.y, pas, aimant);
+    (boite0.0 + delta, boite0.1 + delta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +147,8 @@ mod tests {
         // jamais plat : la poignée s'arrête un pas avant le côté opposé
         let (lo, _) = tirer(b0, Genre::Face, [0, -1], Vec2::new(0.0, 200.0), 16.0, true);
         assert_eq!(lo.z, 48.0);
+        // déplacement d'une boîte de cordon aimanté sur la grille
+        let (lo, hi) = deplacer_boite(b0, Genre::Dessus, Vec2::ZERO, Vec2::new(35.0, -18.0), 16.0, true);
+        assert_eq!((lo, hi), (Vec3::new(32.0, -16.0, 0.0), Vec3::new(96.0, 48.0, 64.0)));
     }
 }

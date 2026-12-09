@@ -14,6 +14,7 @@ pub enum VueProprietes {
     Cles,
     Sorties,
     Entrees,
+    VisGroup,
 }
 
 const SPECIAUX: [&str; 5] = ["!activator", "!caller", "!self", "!player", "!picker"];
@@ -75,13 +76,133 @@ impl Editeur {
         let Some(ent) = doc.entite(e) else { return };
         let (n_s, n_e) = (ent.sorties.as_ref().map_or(0, |v| v.len()), doc.entrees_vers(e).len());
         ui.horizontal(|ui| {
-            for (v, nom) in [(VueProprietes::Cles, crate::langue::t("Clés").to_string()), (VueProprietes::Sorties, tr!("Sorties ({n_s})", "Outputs ({n_s})")), (VueProprietes::Entrees, tr!("Entrées ({n_e})", "Inputs ({n_e})"))] {
+            for (v, nom) in [
+                (VueProprietes::Cles, crate::langue::t("Clés").to_string()),
+                (VueProprietes::Sorties, tr!("Sorties ({n_s})", "Outputs ({n_s})")),
+                (VueProprietes::Entrees, tr!("Entrées ({n_e})", "Inputs ({n_e})")),
+                (VueProprietes::VisGroup, crate::langue::t("VisGroup").to_string()),
+            ] {
                 if ui.selectable_label(self.vue_proprietes == v, nom).clicked() {
                     self.vue_proprietes = v;
                 }
             }
         });
         ui.separator();
+    }
+
+    /// Onglet VisGroup de la fenêtre « Propriétés de l'objet » : cocher / décocher l'appartenance de la sélection à
+    /// chaque visgroup utilisateur, ou en créer un directement.
+    pub(super) fn panneau_visgroups_selection(&mut self, ui: &mut egui::Ui) {
+        let sel = self.session.selection.clone();
+        if sel.is_empty() {
+            return;
+        }
+        let doc = self.session.doc();
+        let Ok((sols, ents, _)) = hm_doc::resoudre(doc, &sel) else { return };
+        let mut editeurs: Vec<Option<&hm_doc::kv::Bloc>> = Vec::with_capacity(sols.len() + ents.len());
+        for s in &sols {
+            if let Some(sol) = doc.solide(*s) {
+                editeurs.push(Some(&sol.editeur));
+            }
+        }
+        for e in &ents {
+            if let Some(ent) = doc.entite(*e) {
+                editeurs.push(ent.editeur.as_ref());
+            }
+        }
+        let total = editeurs.len();
+        let vgs = doc.visgroups();
+        let mut cmd: Option<Commande> = None;
+        if vgs.is_empty() {
+            ui.label(egui::RichText::new(crate::langue::t("aucun visgroup utilisateur dans la map")).weak());
+        } else {
+            egui::ScrollArea::vertical().id_salt("vg_props").max_height(260.0).show(ui, |ui| {
+                for v in &vgs {
+                    let dedans = editeurs.iter().filter(|ed| ed.map_or(false, |b| hm_doc::visgroups::de(b).contains(&v.id))).count();
+                    let mut coche = dedans == total && total > 0;
+                    let partiel = dedans > 0 && dedans < total;
+                    ui.horizontal(|ui| {
+                        let cb = egui::Checkbox::new(&mut coche, &v.nom).indeterminate(partiel);
+                        if ui.add(cb).changed() {
+                            cmd = Some(if coche {
+                                Commande::AjouterAuVisgroup { visgroup: v.id, objets: sel.clone() }
+                            } else {
+                                Commande::RetirerDuVisgroup { visgroup: v.id, objets: sel.clone() }
+                            });
+                        }
+                    });
+                }
+            });
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.proprietes.nouveau_visgroup).hint_text(crate::langue::t("nouveau visgroup")).desired_width(170.0));
+            let nom = self.proprietes.nouveau_visgroup.trim().to_string();
+            if ui.add_enabled(!nom.is_empty(), egui::Button::new(crate::langue::t("Créer"))).clicked() {
+                cmd = Some(Commande::CreerVisgroup { nom, objets: sel, cache: false });
+                self.proprietes.nouveau_visgroup.clear();
+            }
+        });
+        if let Some(c) = cmd {
+            self.executer(c);
+        }
+    }
+
+    /// Champ « Comments » (`editor.comments` du VMF) pour les objets sélectionnés (entités et/ou solides).
+    pub(super) fn section_commentaires(&mut self, ui: &mut egui::Ui) {
+        let sel = self.session.selection.clone();
+        if sel.is_empty() {
+            return;
+        }
+        let doc = self.session.doc();
+        let Ok((sols, ents, _)) = hm_doc::resoudre(doc, &sel) else { return };
+        let mut commun: Option<Option<&str>> = None;
+        let mut meme = true;
+        for s in &sols {
+            let v = doc.solide(*s).and_then(|x| x.editeur.get("comments"));
+            match commun {
+                None => commun = Some(v),
+                Some(c) if c != v => {
+                    meme = false;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if meme {
+            for e in &ents {
+                let v = doc.entite(*e).and_then(|x| x.editeur.as_ref()).and_then(|ed| ed.get("comments"));
+                match commun {
+                    None => commun = Some(v),
+                    Some(c) if c != v => {
+                        meme = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let actuel = if meme { commun.flatten().unwrap_or("").to_string() } else { String::new() };
+        let mut texte = match &self.proprietes.tampon_commentaire {
+            Some((s0, t)) if *s0 == sel => t.clone(),
+            _ => actuel.clone(),
+        };
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(crate::langue::t("Commentaires"));
+            let hint = if meme { crate::langue::t("note d'éditeur (VMF)") } else { crate::langue::t("(différentes)") };
+            let r = ui.add(egui::TextEdit::singleline(&mut texte).hint_text(hint).desired_width(220.0));
+            if r.changed() {
+                self.proprietes.tampon_commentaire = Some((sel.clone(), texte.clone()));
+            }
+            let valider = r.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter) && r.has_focus());
+            if valider && self.proprietes.tampon_commentaire.is_some() {
+                self.proprietes.tampon_commentaire = None;
+                if texte != actuel {
+                    self.executer(Commande::CommentaireEditeur { objets: sel, commentaire: texte });
+                }
+            }
+        });
     }
 
     pub(super) fn panneau_sorties(&mut self, ui: &mut egui::Ui, e: u64) {

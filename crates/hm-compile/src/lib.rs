@@ -714,6 +714,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn displacement_subdivise_compile_et_mesure_dans_le_bsp() {
+        // une pièce fermée contenant un cube dont les 6 faces sont des displacements de puissance 2 subdivisés en
+        // sphère ; vbsp ; les 150 décalages lus dans le BSP (bloc 33) doivent égaler ceux du VMF
+        let Some(o) = Outils::detecter_sans_choix() else { return };
+        let d = std::env::temp_dir().join(format!("hm_compile_subdiv_{}", std::process::id()));
+        let mut s = Session::nouvelle();
+        let m = "DEV/DEV_MEASUREGENERIC01".to_string();
+        let b = s.executer(Commande::CreerBloc { min: [-640.0, -640.0, -16.0], max: [640.0, 640.0, 528.0], materiau: m.clone(), classe: None }).unwrap().crees;
+        s.executer(Commande::Evider { objets: b, epaisseur: 16.0 }).unwrap();
+        let cube = match s.executer(Commande::CreerBloc { min: [-128.0, -128.0, 64.0], max: [128.0, 128.0, 320.0], materiau: "NATURE/BLENDGRASSGRAVEL001A".into(), classe: None }).unwrap().crees[0] {
+            hm_doc::Ref::Solide(i) => i,
+            _ => unreachable!(),
+        };
+        let faces: Vec<hm_doc::RefFace> = s.doc().solide(cube).unwrap().faces.iter().map(|f| hm_doc::RefFace { solide: cube, face: f.id }).collect();
+        s.executer(Commande::CreerDisp { faces: faces.clone(), puissance: 2 }).unwrap();
+        s.executer(Commande::SubdiviserDisp { faces: faces.clone() }).unwrap();
+        s.executer(Commande::CreerEntite { classe: "info_player_start".into(), origine: [0.0, 400.0, 1.0], cles: vec![] }).unwrap();
+        // longueurs des décalages voulus (distances = 0, donc le déplacement total = decalages)
+        let mut voulu: Vec<f64> = faces
+            .iter()
+            .flat_map(|rf| {
+                let f = s.doc().solide(rf.solide).unwrap().faces.iter().find(|f| f.id == rf.face).unwrap();
+                hm_doc::disp::Disp::lire(f.disp.as_ref().unwrap()).unwrap().decalages.into_iter().map(|v| v.length())
+            })
+            .collect();
+        voulu.sort_by(f64::total_cmp);
+        let c = lancer(s.doc().pour_compilation(&o.texture_cordon), "hm_essai_subdiv", &d, &o, Mode::Geometrie, false);
+        let msgs = attendre(&c);
+        assert!(matches!(msgs.last().unwrap(), Message::Fin { reussi: true, .. }), "compilation ratée : {msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, Message::Fuite(_))), "fuite");
+        let bsp = std::fs::read(d.join("hm_essai_subdiv.bsp")).unwrap();
+        let bloc = |i: usize| {
+            let o = 8 + i * 16;
+            (u32::from_le_bytes(bsp[o..o + 4].try_into().unwrap()) as usize, u32::from_le_bytes(bsp[o + 4..o + 8].try_into().unwrap()) as usize)
+        };
+        assert_eq!(bloc(26).1 / 176, 6, "six dispinfo");
+        let (pos, long) = bloc(33);
+        assert_eq!(long / 20, 150, "6 × 25 sommets");
+        let mut lu: Vec<f64> = (0..150)
+            .map(|k| {
+                let e = &bsp[pos + k * 20..pos + k * 20 + 20];
+                let f = |o: usize| f32::from_le_bytes(e[o..o + 4].try_into().unwrap()) as f64;
+                let v = glam::DVec3::new(f(0), f(4), f(8)) * f(12);
+                v.length()
+            })
+            .collect();
+        lu.sort_by(f64::total_cmp);
+        let ecart = voulu.iter().zip(&lu).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(ecart < 0.05, "écart maximal {ecart} ; voulu {voulu:?} ; lu {lu:?}");
+        assert!(lu.last().unwrap() > &80.0, "les coins du cube se sont bien arrondis vers le centre");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// Une salle fermée de six blocs : intérieur `[x0 - demi, x0 + demi] × [-demi, demi] × [0, haut]`.
     fn salle(s: &mut Session, x0: f64, demi: f64, haut: f64, plafond: &str) {
         let m = "DEV/DEV_MEASUREGENERIC01".to_string();

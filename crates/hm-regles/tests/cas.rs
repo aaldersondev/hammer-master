@@ -575,3 +575,25 @@ fn un_objet_declare_compte_pour_le_role() {
     assert_eq!(lancer(r#","objets":[{"nom":"comptoir_plateau","pos":[900,0,52]}]"#).de("sem.role_incomplet").len(), 1);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn envmap_sans_cubemap_signale_et_leve_avec_env_cubemap() {
+    let d = std::env::temp_dir().join(format!("hm_regles_cubemap_{}", std::process::id()));
+    std::fs::create_dir_all(d.join("materials/essai")).unwrap();
+    std::fs::write(d.join("materials/essai/vitre.vmt"), "\"LightmappedGeneric\" { \"$envmap\" \"env_cubemap\" }").unwrap();
+    let mut vfs = Vfs::new();
+    vfs.add_dir(&d);
+    let bloc_reflet = boite_mats([0.0, 0.0, 0.0], [64.0, 64.0, 64.0], ["essai/vitre"; 6], None);
+    let vmf_sans = carte(&[bloc_reflet.clone()], &[]);
+    std::fs::write(d.join("sans.vmf"), &vmf_sans).unwrap();
+    let scene_sans = Scene::load(d.join("sans.vmf"), &vfs, &SceneOptions::default()).unwrap();
+    let r_sans = valider(&scene_sans, &vfs, &Config::default(), &[Famille::Assets]);
+    assert_eq!(r_sans.de("asset.envmap_sans_cubemap").len(), 1);
+
+    let vmf_avec = carte(&[bloc_reflet], &[entite("env_cubemap", "\t\"origin\" \"32 32 96\"\n", &[])]);
+    std::fs::write(d.join("avec.vmf"), &vmf_avec).unwrap();
+    let scene_avec = Scene::load(d.join("avec.vmf"), &vfs, &SceneOptions::default()).unwrap();
+    let r_avec = valider(&scene_avec, &vfs, &Config::default(), &[Famille::Assets]);
+    assert!(r_avec.de("asset.envmap_sans_cubemap").is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}

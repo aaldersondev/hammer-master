@@ -50,6 +50,8 @@ pub struct Soleil {
     pub couleur: DVec3,
     /// La lumière diffuse du ciel.
     pub ambiance: DVec3,
+    /// `SunSpreadAngle` en degrés (0 = ombres nettes).
+    pub etalement: f64,
 }
 
 /// `"r g b luminosité"` → intensité linéaire (1 = blanc plein).
@@ -63,6 +65,18 @@ pub fn intensite(v: &str) -> DVec3 {
         3 => DVec3::new(g(n[0]), g(n[1]), g(n[2])),
         _ => DVec3::new(g(n[0]), g(n[1]), g(n[2])) * (n[3] / 255.0),
     }
+}
+
+/// Préfère `_lightHDR` / `_ambientHDR` lorsqu'il est défini avec des composantes positives (wiki Valve : `"-1 -1 -1 1"`
+/// signifie « reprendre la valeur LDR »), multiplié par `_lightscaleHDR` / `_AmbientScaleHDR`.
+pub fn intensite_hdr(ldr: Option<&str>, hdr: Option<&str>, echelle_hdr: Option<f64>, defaut: &str) -> DVec3 {
+    if let Some(h) = hdr {
+        let n: Vec<f64> = h.split_whitespace().filter_map(|x| x.parse::<f64>().ok()).collect();
+        if n.len() >= 3 && n.iter().take(4).all(|x| *x >= 0.0) {
+            return intensite(h) * echelle_hdr.unwrap_or(1.0).max(0.0);
+        }
+    }
+    intensite(ldr.unwrap_or(defaut))
 }
 
 /// Direction d'avant pour des angles Source (tangage positif = vers le bas).
@@ -128,7 +142,7 @@ impl Document {
             match c.as_str() {
                 "light" | "light_spot" => {
                     let Some(o) = e.origine() else { continue };
-                    let i = intensite(e.get("_light").unwrap_or("255 255 255 200"));
+                    let i = intensite_hdr(e.get("_light"), e.get("_lightHDR"), nombre(e, "_lightscaleHDR"), "255 255 255 200");
                     if i.max_element() <= 0.0 {
                         continue;
                     }
@@ -169,7 +183,13 @@ impl Document {
                     let a = e.angles();
                     // le pitch remplace celui des angles même absent, compté à l'envers
                     let tangage = -nombre(e, "pitch").unwrap_or(0.0);
-                    soleil = Some(Soleil { entite: e.id, direction: -avant(tangage, a.y), couleur: intensite(e.get("_light").unwrap_or("255 255 255 200")), ambiance: intensite(e.get("_ambient").unwrap_or("255 255 255 20")) });
+                    soleil = Some(Soleil {
+                        entite: e.id,
+                        direction: -avant(tangage, a.y),
+                        couleur: intensite_hdr(e.get("_light"), e.get("_lightHDR"), nombre(e, "_lightscaleHDR"), "255 255 255 200"),
+                        ambiance: intensite_hdr(e.get("_ambient"), e.get("_ambientHDR"), nombre(e, "_AmbientScaleHDR"), "255 255 255 20"),
+                        etalement: nombre(e, "SunSpreadAngle").unwrap_or(0.0).clamp(0.0, 20.0),
+                    });
                 }
                 _ => {}
             }
@@ -224,5 +244,42 @@ impl Soleil {
     /// L'éclairement direct du soleil sur une normale `n` (sans ombre).
     pub fn eclairement(&self, n: DVec3) -> DVec3 {
         self.couleur * n.dot(self.direction).max(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Commande, Session};
+
+    #[test]
+    fn lumieres_hdr_et_sun_spread_angle() {
+        let mut s = Session::nouvelle();
+        // _lightHDR = "-1 -1 -1 1" doit garder la valeur LDR
+        s.executer(Commande::CreerEntite {
+            classe: "light".into(),
+            origine: [0.0; 3],
+            cles: vec![("_light".into(), "255 0 0 255".into()), ("_lightHDR".into(), "-1 -1 -1 1".into())],
+        })
+        .unwrap();
+        // _lightHDR positif l'emporte, multiplié par _lightscaleHDR
+        s.executer(Commande::CreerEntite {
+            classe: "light_environment".into(),
+            origine: [0.0; 3],
+            cles: vec![
+                ("_light".into(), "255 255 255 100".into()),
+                ("_lightHDR".into(), "255 255 255 255".into()),
+                ("_lightscaleHDR".into(), "2".into()),
+                ("_ambientHDR".into(), "0 0 255 255".into()),
+                ("_AmbientScaleHDR".into(), "0.5".into()),
+                ("SunSpreadAngle".into(), "5".into()),
+            ],
+        })
+        .unwrap();
+        let (ls, sol) = s.doc().lumieres();
+        assert!((ls[0].couleur.x - 1.0).abs() < 1e-3 && ls[0].couleur.y < 1e-6);
+        let sol = sol.unwrap();
+        assert!((sol.couleur.x - 2.0).abs() < 1e-3);
+        assert!((sol.ambiance.z - 0.5).abs() < 1e-3 && sol.ambiance.x < 1e-6);
+        assert!((sol.etalement - 5.0).abs() < 1e-6);
     }
 }

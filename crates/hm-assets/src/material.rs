@@ -47,14 +47,22 @@ pub struct Material {
     pub decalscale: f32,
     /// Reflet de `$envmap` ; l'eau en a toujours un.
     pub envmap: Option<Envmap>,
+    /// Carte de normales de l'eau (`$normalmap` / `$bumpmap` sur shader `Water`), pour les ondulations du reflet.
+    pub normal_eau: Option<String>,
+    /// Transformation affine 2×3 de `$basetexture2` (`$basetexturetransform2`) : `[m00, m01, m02, m10, m11, m12]`.
+    pub base2_transform: [f32; 6],
 }
 
-/// Reflet d'une cubemap (wiki Valve, « $envmap », « $envmapmask »).
+/// Reflet d'une cubemap (wiki Valve, « $envmap », « $envmapmask », « $envmapcontrast », « $envmapsaturation »).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Envmap {
     /// `$envmaptint` (`$reflecttint` pour l'eau).
     pub teinte: [f32; 3],
     pub masque: MasqueEnvmap,
+    /// `$envmapcontrast` (0 = normal, 1 = carré).
+    pub contraste: f32,
+    /// `$envmapsaturation` (0 = niveaux de gris, 1 = couleur pleine).
+    pub saturation: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,8 +99,51 @@ impl Material {
             tool: tool_of(name),
             decalscale: 1.0,
             envmap: None,
+            normal_eau: None,
+            base2_transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         }
     }
+}
+
+/// Décode une matrice de transformation UV Source (`$basetexturetransform`, `$basetexturetransform2`) :
+/// `"center cx cy scale sx sy rotate deg translate tx ty"` → `[m00, m01, m02, m10, m11, m12]`.
+pub fn parse_texture_transform(v: &str) -> Option<[f32; 6]> {
+    let mut toks = v.split_whitespace().peekable();
+    let (mut cx, mut cy) = (0.5f32, 0.5f32);
+    let (mut sx, mut sy) = (1.0f32, 1.0f32);
+    let mut rot = 0.0f32;
+    let (mut tx, mut ty) = (0.0f32, 0.0f32);
+    let mut vu = false;
+    while let Some(k) = toks.next() {
+        let mut num = || toks.next().and_then(|s| s.parse::<f32>().ok());
+        if k.eq_ignore_ascii_case("center") {
+            let (a, b) = (num()?, num()?);
+            (cx, cy) = (a, b);
+            vu = true;
+        } else if k.eq_ignore_ascii_case("scale") {
+            let (a, b) = (num()?, num()?);
+            (sx, sy) = (a, b);
+            vu = true;
+        } else if k.eq_ignore_ascii_case("rotate") {
+            rot = num()?;
+            vu = true;
+        } else if k.eq_ignore_ascii_case("translate") {
+            let (a, b) = (num()?, num()?);
+            (tx, ty) = (a, b);
+            vu = true;
+        }
+    }
+    if !vu {
+        return None;
+    }
+    let (s, c) = rot.to_radians().sin_cos();
+    let m00 = c * sx;
+    let m01 = -s * sy;
+    let m02 = -cx * m00 - cy * m01 + cx + tx;
+    let m10 = s * sx;
+    let m11 = c * sy;
+    let m12 = -cx * m10 - cy * m11 + cy + ty;
+    Some([m00, m01, m02, m10, m11, m12])
 }
 
 pub fn normalize(name: &str) -> String {
@@ -221,9 +272,15 @@ pub fn load_material(vfs: &Vfs, name: &str) -> Material {
     m.reflet = reflet_de_vitrage(&name, &p, m.translucent && !m.additive);
     m.bump = p.get("$bumpmap").map_or(false, |s| !s.trim().is_empty());
     m.decalscale = p.get("$decalscale").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0).unwrap_or(1.0);
+    if let Some(xf) = p.get("$basetexturetransform2").and_then(|v| parse_texture_transform(v)) {
+        m.base2_transform = xf;
+    }
+    let texture = |k: &str| p.get(k).map(|s| normalize(s)).filter(|s| !s.is_empty());
+    if shader.starts_with("water") {
+        m.normal_eau = texture("$normalmap").or_else(|| texture("$bumpmap"));
+    }
     let a_envmap = p.get("$envmap").map_or(false, |s| !s.trim().is_empty());
     if a_envmap || shader.starts_with("water") {
-        let texture = |k: &str| p.get(k).map(|s| normalize(s)).filter(|s| !s.is_empty());
         let bump = texture("$bumpmap").or_else(|| texture("$normalmap"));
         let masque = match (flag(p.get("$normalmapalphaenvmapmask")), &bump, texture("$envmapmask")) {
             (true, Some(b), _) => MasqueEnvmap::AlphaNormales(b.clone()),
@@ -232,7 +289,18 @@ pub fn load_material(vfs: &Vfs, name: &str) -> Material {
             _ => MasqueEnvmap::Aucun,
         };
         let cle_teinte = if shader.starts_with("water") { "$reflecttint" } else { "$envmaptint" };
-        m.envmap = Some(Envmap { teinte: p.get(cle_teinte).and_then(|v| color(v)).unwrap_or([1.0; 3]), masque });
+        let scalaire = |k: &str, def: f32| {
+            p.get(k)
+                .and_then(|v| v.trim().parse::<f32>().ok().or_else(|| color(v).map(|c| c[0])))
+                .unwrap_or(def)
+                .clamp(0.0, 1.0)
+        };
+        m.envmap = Some(Envmap {
+            teinte: p.get(cle_teinte).and_then(|v| color(v)).unwrap_or([1.0; 3]),
+            masque,
+            contraste: scalaire("$envmapcontrast", 0.0),
+            saturation: scalaire("$envmapsaturation", 1.0),
+        });
     }
     m.shader = shader;
     m
@@ -303,5 +371,35 @@ mod tests {
         assert_eq!(reflet_de_vitrage("megalopole/flaque", &p(&[("$envmap", "env_cubemap")]), true), 0.0);
         // verre opaque : rien
         assert_eq!(reflet_de_vitrage("megalopole/glass_shop", &shop, false), 0.0);
+    }
+
+    #[test]
+    fn basetexturetransform2_et_envmap_avance() {
+        let xf = parse_texture_transform("center .5 .5 scale 2 4 rotate 90 translate .25 -.5").unwrap();
+        let app = |u: f32, v: f32| (xf[0] * u + xf[1] * v + xf[2], xf[3] * u + xf[4] * v + xf[5]);
+        // centre (0.5, 0.5) → déplacé seulement par translate → (0.75, 0.0)
+        let (u0, v0) = app(0.5, 0.5);
+        assert!((u0 - 0.75).abs() < 1e-5 && v0.abs() < 1e-5, "{u0} {v0}");
+        // (1.0, 0.5) → d=(0.5,0), scale=(1,0), rot 90°=(0,1), +center+translate=(0.75, 1.0)
+        let (u1, v1) = app(1.0, 0.5);
+        assert!((u1 - 0.75).abs() < 1e-5 && (v1 - 1.0).abs() < 1e-5, "{u1} {v1}");
+
+        let dir = std::env::temp_dir().join(format!("hm_mat_avance_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("materials/essai")).unwrap();
+        std::fs::write(
+            dir.join("materials/essai/melange.vmt"),
+            "\"WorldVertexTransition\" { \"$basetexture\" \"a\" \"$basetexture2\" \"b\" \"$basetexturetransform2\" \"center 0 0 scale 0.5 0.5 rotate 0 translate 0.1 0.2\" \"$envmap\" \"env_cubemap\" \"$envmapcontrast\" \"0.75\" \"$envmapsaturation\" \"0.25\" }",
+        )
+        .unwrap();
+        std::fs::write(dir.join("materials/essai/eau_norm.vmt"), "\"Water\" { \"$normalmap\" \"nature/water_dx70_normal\" \"$fogcolor\" \"{8 16 19}\" }").unwrap();
+        let mut vfs = Vfs::new();
+        vfs.add_dir(&dir);
+        let m = load_material(&vfs, "essai/melange");
+        assert!((m.base2_transform[0] - 0.5).abs() < 1e-5 && (m.base2_transform[2] - 0.1).abs() < 1e-5 && (m.base2_transform[5] - 0.2).abs() < 1e-5);
+        let e = m.envmap.as_ref().unwrap();
+        assert!((e.contraste - 0.75).abs() < 1e-5 && (e.saturation - 0.25).abs() < 1e-5);
+        let eau = load_material(&vfs, "essai/eau_norm");
+        assert_eq!(eau.normal_eau.as_deref(), Some("nature/water_dx70_normal"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

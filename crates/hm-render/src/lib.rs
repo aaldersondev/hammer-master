@@ -30,6 +30,8 @@ const F_BLEND: u32 = 32;
 const F_ENV_ALPHA_BASE: u32 = 64;
 const F_ENV_ALPHA_2: u32 = 128;
 const F_ENV_COULEUR_2: u32 = 256;
+/// Eau : la seconde texture (`tex2`) est une carte de normales linéaire qui ondule le reflet.
+const F_EAU_NORMALE: u32 = 512;
 
 // ------------------------------------------------------------------ périphérique
 
@@ -247,6 +249,28 @@ struct MatU {
     pad: f32,
     /// Reflet de la cubemap : teinte ; w = 0 aucun, 1 ajouté (masque selon les drapeaux), 2 eau (Fresnel).
     envmap: [f32; 4],
+    /// Paramètres du reflet : `[contraste ($envmapcontrast), saturation ($envmapsaturation), 0, 0]`.
+    env_params: [f32; 4],
+    /// Transformation affine de `$basetexture2` (`$basetexturetransform2`) : ligne U `[m00, m01, m02, 0]`.
+    xform2_u: [f32; 4],
+    /// Transformation affine de `$basetexture2` (`$basetexturetransform2`) : ligne V `[m10, m11, m12, 0]`.
+    xform2_v: [f32; 4],
+}
+
+impl MatU {
+    fn simple(color: [f32; 4], flags: u32) -> Self {
+        Self {
+            color,
+            flags,
+            alpha_ref: 0.5,
+            reflet: 0.0,
+            pad: 0.0,
+            envmap: [0.0; 4],
+            env_params: [0.0, 1.0, 0.0, 0.0],
+            xform2_u: [1.0, 0.0, 0.0, 0.0],
+            xform2_v: [0.0, 1.0, 0.0, 0.0],
+        }
+    }
 }
 
 #[repr(C)]
@@ -580,10 +604,10 @@ impl Renderer {
                     Tool::Invisible => [0.50, 0.50, 0.95, 0.30],
                     Tool::Other => [0.70, 0.70, 0.70, 0.30],
                 };
-                (MatU { color: c, flags: F_FLAT | F_UNLIT, alpha_ref: 0.5, reflet: 0.0, pad: 0.0, envmap: [0.0; 4] }, Pass::Tools)
+                (MatU::simple(c, F_FLAT | F_UNLIT), Pass::Tools)
             } else if !m.found {
                 // matériau introuvable : magenta, comme le damier du jeu
-                (MatU { color: [1.0, 0.0, 1.0, 1.0], flags: F_FLAT | F_UNLIT, alpha_ref: 0.5, reflet: 0.0, pad: 0.0, envmap: [0.0; 4] }, Pass::Opaque)
+                (MatU::simple([1.0, 0.0, 1.0, 1.0], F_FLAT | F_UNLIT), Pass::Opaque)
             } else {
                 let mut flags = 0;
                 let blend = m.translucent || m.alpha < 0.999;
@@ -610,13 +634,27 @@ impl Renderer {
                     color = [0.55, 0.55, 0.58, m.alpha]; // texture introuvable : gris
                 }
                 let pass = if m.additive { Pass::Additive } else if blend { Pass::Blend } else { Pass::Opaque };
-                (MatU { color, flags, alpha_ref: m.alpha_ref, reflet: m.reflet, pad: 0.0, envmap: [0.0; 4] }, pass)
+                let xf = m.base2_transform;
+                (
+                    MatU {
+                        color,
+                        flags,
+                        alpha_ref: m.alpha_ref,
+                        reflet: m.reflet,
+                        pad: 0.0,
+                        envmap: [0.0; 4],
+                        env_params: [0.0, 1.0, 0.0, 0.0],
+                        xform2_u: [xf[0], xf[1], xf[2], 0.0],
+                        xform2_v: [xf[3], xf[4], xf[5], 0.0],
+                    },
+                    pass,
+                )
             };
             materials.push(mk_mat(u, tex.unwrap_or(&white), tex2.or(tex).unwrap_or(&white)));
             passes.push((pass, !m.nocull));
         }
         let alert = materials.len() as u32;
-        materials.push(mk_mat(MatU { color: [1.0, 0.05, 0.05, 1.0], flags: F_FLAT | F_UNLIT, alpha_ref: 0.5, reflet: 0.0, pad: 0.0, envmap: [0.0; 4] }, &white, &white));
+        materials.push(mk_mat(MatU::simple([1.0, 0.05, 0.05, 1.0], F_FLAT | F_UNLIT), &white, &white));
         passes.push((Pass::Opaque, true));
 
         // ---- monde

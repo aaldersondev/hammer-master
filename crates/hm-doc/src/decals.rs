@@ -40,12 +40,18 @@ pub fn cles_overlay(point: DVec3, face: &Face, materiau: &str, taille: [f64; 2])
     ]
 }
 
+/// Base locale d'un overlay : `(BasisOrigin, BasisU, BasisV, BasisNormal)`.
+pub fn base_overlay(e: &Entite) -> Option<(DVec3, DVec3, DVec3, DVec3)> {
+    let v = |k: &str| e.get(k).and_then(lire_vec3);
+    Some((v("BasisOrigin").or(e.origine())?, v("BasisU")?, v("BasisV")?, v("BasisNormal")?))
+}
+
 /// Les quatre coins d'un overlay dans le monde (un peu au-dessus de sa surface, `ecart`) et leurs coordonnées de
 /// texture (0–1).
 pub fn coins_overlay(e: &Entite, ecart: f64) -> Option<[(DVec3, [f64; 2]); 4]> {
     let v = |k: &str| e.get(k).and_then(lire_vec3);
     let f = |k: &str, d: f64| e.get(k).and_then(|x| x.trim().parse::<f64>().ok()).unwrap_or(d);
-    let (o, u, vv, n) = (v("BasisOrigin").or(e.origine())?, v("BasisU")?, v("BasisV")?, v("BasisNormal")?);
+    let (o, u, vv, n) = base_overlay(e)?;
     let (su, eu, sv, ev) = (f("StartU", 0.0), f("EndU", 1.0), f("StartV", 0.0), f("EndV", 1.0));
     let uvs = [[su, sv], [su, ev], [eu, ev], [eu, sv]];
     let mut out = [(DVec3::ZERO, [0.0; 2]); 4];

@@ -67,3 +67,29 @@ pub fn systemes(pcf: &[u8]) -> Result<Vec<String>, String> {
     }
     Ok(noms)
 }
+
+/// Chemins de matériaux (`.vmt`, normalisés sans préfixe `materials/` ni `.vmt`) référencés dans un `.pcf` binaire.
+pub fn materiaux(pcf: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for seg in pcf.split(|&b| b == 0) {
+        if seg.len() < 5 || seg.len() > 260 {
+            continue;
+        }
+        if !seg.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'_' | b'-' | b'.')) {
+            continue;
+        }
+        let Ok(s) = std::str::from_utf8(seg) else { continue };
+        let bas = s.to_ascii_lowercase().replace('\\', "/");
+        if !bas.ends_with(".vmt") {
+            continue;
+        }
+        let mut p = bas.trim_start_matches('/').trim_end_matches(".vmt");
+        if let Some(r) = p.strip_prefix("materials/") {
+            p = r;
+        }
+        if !p.is_empty() && !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}

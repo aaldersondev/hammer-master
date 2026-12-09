@@ -16,6 +16,7 @@ pub const REGLES: &[Regle] = &[
     Regle { id: "asset.skin", niveau: Niveau::Avertissement, titre: "Skin hors limites", explication: "La clé skin dépasse le nombre de familles de skins du modèle.", source: "table des skins du .mdl" },
     Regle { id: "asset.autre_jeu", niveau: Niveau::Avertissement, titre: "Fichier d'un autre jeu", explication: "Le fichier ne vient que du contenu d'un autre jeu (Counter-Strike: Source…) : les joueurs qui ne l'ont pas monté voient un damier ou « ERROR ». À embarquer dans la map, ou à remplacer.", source: "provenance par montage" },
     Regle { id: "asset.local", niveau: Niveau::Avertissement, titre: "Fichier présent seulement sur ce PC", explication: "Le fichier vient d'un dossier libre du jeu ou d'un addon local, qui n'est ni dans le jeu de base ni embarqué dans la map.", source: "provenance par montage" },
+    Regle { id: "asset.envmap_sans_cubemap", niveau: Niveau::Avertissement, titre: "Surface réfléchissante sans env_cubemap", explication: "Des surfaces utilisent un matériau avec $envmap (ou de l'eau) mais la map ne contient aucune entité env_cubemap : les reflets compilés seront noirs ou cassés en jeu.", source: "wiki Valve « Cubemaps »" },
 ];
 
 /// D'où vient un fichier, d'après le montage qui l'a fourni.
@@ -73,6 +74,9 @@ pub fn verifier(scene: &Scene, vfs: &Vfs, config: &Config, out: &mut Vec<Constat
         }
     }
     let ou = |nom: &str| emploi.get(nom).copied();
+    let mut premier_envmap: Option<(u32, &str)> = None;
+    let mut nb_mats_envmap = 0usize;
+    let mut nb_solides_envmap = 0usize;
     for m in &scene.materials {
         if m.tool.is_some() || m.name.is_empty() {
             continue;
@@ -85,6 +89,13 @@ pub fn verifier(scene: &Scene, vfs: &Vfs, config: &Config, out: &mut Vec<Constat
             out.push(c);
             continue;
         }
+        if m.envmap.is_some() {
+            if premier_envmap.is_none() {
+                premier_envmap = Some((objet, &m.name));
+            }
+            nb_mats_envmap += 1;
+            nb_solides_envmap += n;
+        }
         if let Some(mount) = m.mount {
             let (label, p) = de(mount);
             let regle = match p {
@@ -95,6 +106,23 @@ pub fn verifier(scene: &Scene, vfs: &Vfs, config: &Config, out: &mut Vec<Constat
             if let Some(regle) = regle {
                 out.push(Constat::objet(scene, regle, objet, hm_langue::tr!("matériau « {} », posé sur {n} solide(s), ne vient que de {label}", "material \"{}\", used on {n} solid(s), only comes from {label}", m.name)).mesure(n as f32));
             }
+        }
+    }
+    if let Some((objet, nom_mat)) = premier_envmap {
+        let a_cubemap = scene.vmf.entities().any(|e| e.classname().eq_ignore_ascii_case("env_cubemap"));
+        if !a_cubemap {
+            out.push(
+                Constat::objet(
+                    scene,
+                    "asset.envmap_sans_cubemap",
+                    objet,
+                    hm_langue::tr!(
+                        "matériau réfléchissant « {nom_mat} » ({nb_mats_envmap} matériau(x) avec $envmap sur {nb_solides_envmap} solide(s)) mais aucune entité env_cubemap dans la map",
+                        "reflective material \"{nom_mat}\" ({nb_mats_envmap} material(s) with $envmap on {nb_solides_envmap} solid(s)) but no env_cubemap entity in the map"
+                    ),
+                )
+                .mesure(nb_solides_envmap as f32),
+            );
         }
     }
     for t in &scene.report.missing_textures {

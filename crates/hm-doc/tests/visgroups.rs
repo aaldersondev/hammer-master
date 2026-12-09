@@ -236,8 +236,8 @@ fn cordon_du_hammer_d_origine() {
 #[test]
 fn cocher_un_visgroup_d_une_vraie_map() {
     // une map de Hammer++ du PC, avec un visgroup « Propper » ; absente ailleurs : test sauté
-    let p = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Desktop/map_mainlife_dark/map/gm.vmf");
-    let Ok(mut s) = Session::ouvrir(&p) else { return };
+    let p = std::path::Path::new("C:/Users/Julien/Desktop/map_mainlife_dark/map/gm.vmf");
+    let Ok(mut s) = Session::ouvrir(p) else { return };
     let vg = s.doc().visgroups();
     let Some(v) = vg.first().cloned() else { return };
     let membres: Vec<u64> = s.doc().entites().filter(|e| e.editeur.as_ref().map_or(false, |ed| hm_doc::visgroups::de(ed).contains(&v.id))).map(|e| e.id).collect();
@@ -261,4 +261,19 @@ fn camera_active_du_bloc_cameras() {
     assert_eq!(d.camera_active(), None);
     let (d, _) = hm_doc::Document::lire(b"world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n").unwrap();
     assert_eq!(d.camera_active(), None);
+}
+
+#[test]
+fn commentaire_editeur_aller_retour() {
+    let mut s = Session::nouvelle();
+    let b = s.executer(Commande::CreerBloc { min: [0.0; 3], max: [64.0; 3], materiau: "dev/dev_measuregeneric01".into(), classe: None }).unwrap().crees[0];
+    let e = s.executer(Commande::CreerEntite { classe: "info_target".into(), origine: [0.0; 3], cles: vec![] }).unwrap().crees[0];
+    faire(&mut s, Commande::CommentaireEditeur { objets: vec![b, e], commentaire: "mur nord".into() });
+    let Ref::Solide(sid) = b else { panic!() };
+    let Ref::Entite(eid) = e else { panic!() };
+    assert_eq!(s.doc().solide(sid).unwrap().editeur.get("comments"), Some("mur nord"));
+    assert_eq!(s.doc().entite(eid).unwrap().editeur.as_ref().and_then(|ed| ed.get("comments")), Some("mur nord"));
+    faire(&mut s, Commande::CommentaireEditeur { objets: vec![b, e], commentaire: String::new() });
+    assert_eq!(s.doc().solide(sid).unwrap().editeur.get("comments"), None);
+    assert_eq!(s.doc().entite(eid).unwrap().editeur.as_ref().and_then(|ed| ed.get("comments")), None);
 }

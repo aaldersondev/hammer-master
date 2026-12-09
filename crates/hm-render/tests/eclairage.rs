@@ -68,7 +68,7 @@ fn lumiere_et_ombre_sur_la_carte_graphique() {
         let v = l.position - Vec3::new(p[0], p[1], 0.0);
         i * (v.z / v.length()) / v.length_squared()
     };
-    let e = Eclairage { lumieres: vec![l], soleil: None, ciel: Vec3::ZERO, ajout: Vec3::ZERO, ombres: true, bornes };
+    let e = Eclairage { lumieres: vec![l], soleil: None, etalement_soleil: 0.0, centre_soleil: None, ciel: Vec3::ZERO, ajout: Vec3::ZERO, ombres: true, bornes };
     // éclairés : à gauche, en haut, en bas ; dans l'ombre de la plaque : vers +x (elle tombe sur [300, 500])
     let points = [[-300.0, 0.0], [0.0, 300.0], [-100.0, -250.0], [400.0, 0.0], [350.0, 40.0]];
     let lu = rendre(&r, &mut bib, &e, &points);
@@ -87,10 +87,32 @@ fn lumiere_et_ombre_sur_la_carte_graphique() {
 
     // un soleil à 45° venant de -x, et le ciel : l'ombre de la plaque tombe sur [250, 350] en x
     let soleil = Vec3::new(-1.0, 0.0, 1.0).normalize();
-    let e3 = Eclairage { lumieres: vec![], soleil: Some((soleil, Vec3::splat(0.5))), ciel: Vec3::splat(0.2), ajout: Vec3::ZERO, ombres: true, bornes };
+    let e3 = Eclairage { lumieres: vec![], soleil: Some((soleil, Vec3::splat(0.5))), etalement_soleil: 0.0, centre_soleil: None, ciel: Vec3::splat(0.2), ajout: Vec3::ZERO, ombres: true, bornes };
     let lu3 = rendre(&r, &mut bib, &e3, &[[-300.0, 0.0], [300.0, 0.0]]);
     let plein = 0.5 * soleil.z + 0.2;
     eprintln!("soleil : rendu {lu3:?} ; plein {plein}");
     assert!((lu3[0] - plein).abs() < 0.03 * plein + 0.004, "au soleil : {} pour {plein}", lu3[0]);
     assert!(lu3[1] < 0.2 + 0.01 && lu3[1] > 0.2 * 0.6, "à l'ombre du soleil, sous le ciel : {} (ciel seul 0.2)", lu3[1]);
+
+    // SunSpreadAngle (PCF doux) : juste au bord de l'ombre (x = 250), la pénombre est intermédiaire
+    // et sur une grande map (32k), centre_soleil garde l'ombre nette autour de la caméra
+    let grandes_bornes = (Vec3::new(-16384.0, -16384.0, 0.0), Vec3::new(16384.0, 16384.0, 100.0));
+    let e_centre = Eclairage {
+        lumieres: vec![],
+        soleil: Some((soleil, Vec3::splat(0.5))),
+        etalement_soleil: 0.0,
+        centre_soleil: Some(Vec3::ZERO),
+        ciel: Vec3::ZERO,
+        ajout: Vec3::ZERO,
+        ombres: true,
+        bornes: grandes_bornes,
+    };
+    let lu_centre = rendre(&r, &mut bib, &e_centre, &[[-300.0, 0.0], [300.0, 0.0]]);
+    assert!(lu_centre[0] > 0.3 && lu_centre[1] < 0.02, "ombre soleil centrée sur grande map : {lu_centre:?}");
+
+    let e_doux = Eclairage { etalement_soleil: 6.0, ..e_centre };
+    let bord = rendre(&r, &mut bib, &e_doux, &[[248.0, 0.0], [250.0, 0.0], [252.0, 0.0], [256.0, 0.0]]);
+    eprintln!("penombre PCF : {bord:?}");
+    let plein_sol = 0.5 * soleil.z;
+    assert!(bord.iter().any(|&v| v > 0.03 && v < plein_sol - 0.03), "pénombre attendue près du bord (SunSpreadAngle=6) : {bord:?}");
 }

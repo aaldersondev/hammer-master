@@ -82,6 +82,11 @@ pub struct Eclairage {
     pub lumieres: Vec<LumiereRendu>,
     /// Vers le soleil, couleur.
     pub soleil: Option<(Vec3, Vec3)>,
+    /// `SunSpreadAngle` en degrés (0 = ombres nettes, > 0 = pénombre PCF).
+    pub etalement_soleil: f32,
+    /// Centre facultatif de la carte d'ombre du soleil (autour de la caméra sur une grande map, pour garder des
+    /// ombres fines sans perdre la profondeur de la map). `None` : couvre toute la boîte `bornes`.
+    pub centre_soleil: Option<Vec3>,
     /// La lumière diffuse du ciel (reçue en entier par une face tournée vers le haut sous un ciel dégagé).
     pub ciel: Vec3,
     /// Ajoutée partout : tient lieu des rebonds que l'aperçu ne calcule pas.
@@ -132,6 +137,23 @@ fn vue_dir(bornes: (Vec3, Vec3), vers: Vec3) -> (Mat4, f32) {
     (m, r)
 }
 
+/// Vue orthographique du soleil recentrée autour de `centre` (rayon borné à `3072 u` sur grande map pour garder des
+/// ombres fines) tout en conservant la profondeur de la map entière pour ne pas couper les bâtiments au loin.
+fn vue_soleil(bornes: (Vec3, Vec3), centre: Option<Vec3>, vers: Vec3) -> (Mat4, f32) {
+    let c_map = (bornes.0 + bornes.1) * 0.5;
+    let r_map = ((bornes.1 - bornes.0).length() * 0.5).max(64.0) + 16.0;
+    let (c, r_xy) = match centre {
+        Some(p) if r_map > 3072.0 => (p, 3072.0),
+        _ => (c_map, r_map),
+    };
+    let v = vers.normalize();
+    let haut = if v.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+    // profondeur : couvre la sphère de la map entière depuis `c`
+    let r_z = r_map + (c - c_map).length();
+    let m = Mat4::orthographic_rh(-r_xy, r_xy, -r_xy, r_xy, 0.0, 2.0 * r_z) * Mat4::look_at_rh(c + v * r_z, c, haut);
+    (m, r_xy)
+}
+
 pub(crate) struct Moteur {
     pub(crate) layout: wgpu::BindGroupLayout,
     pipe_monde: wgpu::RenderPipeline,
@@ -152,8 +174,8 @@ struct Etat {
     /// Ce que contient chaque emplacement d'ombre de lumière (position, portée).
     emplacements: Vec<Option<[u32; 4]>>,
     version: Option<u64>,
-    /// Bornes et direction du soleil des ombres directionnelles déjà faites.
-    cle_dir: Option<[u32; 9]>,
+    /// Bornes, centre du soleil et direction du soleil des ombres directionnelles déjà faites.
+    cle_dir: Option<[u32; 12]>,
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -322,7 +344,8 @@ impl Moteur {
             }
         }
         let ciel = directions_ciel();
-        let (m_soleil, r) = vue_dir(e.bornes, e.soleil.map_or(Vec3::Z, |s| s.0));
+        let (m_soleil, r_sol) = vue_soleil(e.bornes, e.centre_soleil, e.soleil.map_or(Vec3::Z, |s| s.0));
+        let r_ciel = ((e.bornes.1 - e.bornes.0).length() * 0.5).max(64.0) + 16.0;
         mats[6 * MAX_OMBRES] = m_soleil;
         for j in 0..N_CIEL {
             mats[6 * MAX_OMBRES + 1 + j] = vue_dir(e.bornes, ciel[j].0).0;
@@ -339,11 +362,11 @@ impl Moteur {
         let sd = e.soleil.map_or(Vec3::Z, |s| s.0.normalize());
         u.extend([sd.x, sd.y, sd.z, if avec_dir && e.soleil.is_some() { 0.0 } else { -1.0 }]);
         let sc = e.soleil.map_or(Vec3::ZERO, |s| s.1);
-        u.extend([sc.x, sc.y, sc.z, 0.0]);
+        u.extend([sc.x, sc.y, sc.z, e.etalement_soleil.max(0.0)]);
         u.extend([e.ciel.x, e.ciel.y, e.ciel.z, if avec_dir && ciel_actif { 1.0 } else { 0.0 }]);
         u.extend([e.ajout.x, e.ajout.y, e.ajout.z, 0.0]);
         // tailles d'un texel en unités : soleil et ciel (orthographiques), cube (par unité de distance)
-        u.extend([2.0 * r / TAILLE_SOLEIL as f32, 2.0 * r / TAILLE_CIEL as f32, 2.0 / TAILLE_CUBE as f32, 0.0]);
+        u.extend([2.0 * r_sol / TAILLE_SOLEIL as f32, 2.0 * r_ciel / TAILLE_CIEL as f32, 2.0 / TAILLE_CUBE as f32, 0.0]);
         for (dj, w) in ciel {
             u.extend([dj.x, dj.y, dj.z, w]);
         }
@@ -385,14 +408,19 @@ impl Moteur {
         }
         if avec_dir {
             let s = e.soleil.map_or(Vec3::Z, |s| s.0);
-            let mut cle = [0u32; 9];
+            let cs = e.centre_soleil.unwrap_or(Vec3::ZERO);
+            let mut cle = [0u32; 12];
             cle[..6].copy_from_slice(&bits(&[e.bornes.0.x, e.bornes.0.y, e.bornes.0.z, e.bornes.1.x, e.bornes.1.y, e.bornes.1.z]));
-            cle[6..].copy_from_slice(&bits(&[s.x, s.y, s.z]));
+            cle[6..9].copy_from_slice(&bits(&[s.x, s.y, s.z]));
+            cle[9..12].copy_from_slice(&bits(&[cs.x, cs.y, cs.z]));
             if et.cle_dir != Some(cle) {
+                let refaire_ciel = et.cle_dir.map_or(true, |c| c[..6] != cle[..6]);
                 et.cle_dir = Some(cle);
                 self.passe(enc, et.soleil.as_ref().unwrap(), 0, (6 * MAX_OMBRES) as u32, bib, monde);
-                for j in 0..N_CIEL {
-                    self.passe(enc, et.ciel.as_ref().unwrap(), j as u32, (6 * MAX_OMBRES + 1 + j) as u32, bib, monde);
+                if refaire_ciel {
+                    for j in 0..N_CIEL {
+                        self.passe(enc, et.ciel.as_ref().unwrap(), j as u32, (6 * MAX_OMBRES + 1 + j) as u32, bib, monde);
+                    }
                 }
             }
         }

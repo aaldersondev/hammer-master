@@ -181,6 +181,9 @@ pub enum Commande {
     },
     /// Coud les bords communs de displacements voisins : les points d'un bord partagé prennent leur position moyenne.
     CoudreDisp { faces: Vec<RefFace> },
+    /// Subdivise des displacements voisins (Catmull-Clark) pour former une surface arrondie continue (`offsets`,
+    /// `offset_normals`, `subdiv = 1`).
+    SubdiviserDisp { faces: Vec<RefFace> },
     /// Pose un décal (`infodecal`) en ce point : le jeu le colle sur la surface la plus proche (Maj+D).
     PoserDecal { point: [f64; 3], materiau: String },
     /// Pose un overlay (`info_overlay`) sur une face, centré en `point`, de `taille` unités (Maj+O).
@@ -241,6 +244,9 @@ pub enum Commande {
     /// Couleur d'éditeur (bloc `editor`, clé `color`) des objets : leurs solides et leurs entités, groupes dépliés
     /// (« Change Color of Objects » de Hammer++). Elle colore les solides dans les vues 2D.
     CouleurEditeur { objets: Vec<Ref>, couleur: [u8; 3] },
+    /// Commentaire d'éditeur (bloc `editor`, clé `comments`) des objets (« Comments » de la fenêtre Propriétés de
+    /// Hammer). Vide : retire la clé.
+    CommentaireEditeur { objets: Vec<Ref>, commentaire: String },
     /// Un solide convexe : l'enveloppe des `points` (au moins quatre, pas tous dans un plan), comme l'outil polygone
     /// de Hammer++ (un contour tracé dans une vue 2D, extrudé) ; `classe` : lié à cette entité à brosses.
     CreerEnveloppe {
@@ -306,6 +312,7 @@ impl Commande {
                 crate::disp::Pinceau::Alpha { .. } => hm_langue::t("peindre l'alpha").into(),
             },
             Commande::CoudreDisp { faces } => hm_langue::tr!("coudre {} displacement(s)", "sew {} displacement(s)", faces.len()),
+            Commande::SubdiviserDisp { faces } => hm_langue::tr!("subdiviser {} displacement(s)", "subdivide {} displacement(s)", faces.len()),
             Commande::PoserOverlay { materiau, .. } => format!("overlay {materiau}"),
             Commande::Creuser { outils, .. } => hm_langue::tr!("creuser avec {}", "carve with {}", n(outils)),
             Commande::Fusionner { objets } => hm_langue::tr!("fusionner {}", "merge {}", n(objets)),
@@ -322,6 +329,7 @@ impl Commande {
             Commande::Evider { objets, epaisseur } => hm_langue::tr!("évider {} (murs de {})", "hollow {} (walls of {})", n(objets), crate::kv::nombre(*epaisseur)),
             Commande::FondreInstance { .. } => hm_langue::t("fondre une instance").into(),
             Commande::CouleurEditeur { objets, .. } => hm_langue::tr!("couleur de {}", "color of {}", n(objets)),
+            Commande::CommentaireEditeur { objets, .. } => hm_langue::tr!("commentaire de {}", "comment on {}", n(objets)),
             Commande::CreerEnveloppe { points, .. } => hm_langue::tr!("créer un solide de {} points", "create a solid from {} points", points.len()),
             Commande::Lot { nom, .. } => nom.clone(),
         }
@@ -717,6 +725,26 @@ impl Commande {
                     }
                 }
                 Ok(Resultat { crees: vec![], message: hm_langue::tr!("{} point(s) cousu(s)", "{} point(s) sewn", cibles.len()) })
+            }
+            Commande::SubdiviserDisp { faces } => {
+                let mut refs: Vec<RefFace> = Vec::with_capacity(faces.len());
+                let mut entrees: Vec<(crate::disp::Disp, Vec<DVec3>, DVec3)> = Vec::with_capacity(faces.len());
+                for rf in faces {
+                    if refs.contains(rf) {
+                        continue;
+                    }
+                    let poly = polygone(tx.doc(), *rf)?;
+                    let f = tx.doc().solide(rf.solide).and_then(|s| s.faces.iter().find(|x| x.id == rf.face)).unwrap();
+                    let d = f.disp.as_ref().and_then(crate::disp::Disp::lire).ok_or_else(|| hm_langue::tr!("la face {} n'est pas un displacement", "face {} is not a displacement", rf.face))?;
+                    let n = f.normale();
+                    refs.push(*rf);
+                    entrees.push((d, poly, n));
+                }
+                let liees = crate::disp::subdiviser(&mut entrees)?;
+                for &i in &liees {
+                    face_mut(tx, refs[i])?.disp = Some(entrees[i].0.ecrire());
+                }
+                Ok(Resultat { crees: vec![], message: hm_langue::tr!("{} displacement(s) subdivisé(s)", "{} displacement(s) subdivided", liees.len()) })
             }
             Commande::PoserDecal { point, materiau } => {
                 if materiau.trim().is_empty() {
@@ -1142,6 +1170,21 @@ impl Commande {
                 }
                 Ok(Resultat::default())
             }
+            Commande::CommentaireEditeur { objets, commentaire } => {
+                let (solides, entites, _) = resoudre(tx.doc(), objets)?;
+                let propre = commentaire.replace(['"', '\r', '\n'], " ");
+                let propre = propre.trim();
+                for r in solides.iter().map(|s| Ref::Solide(*s)).chain(entites.iter().map(|e| Ref::Entite(*e))) {
+                    if let Some(b) = editeur_de(tx, r) {
+                        if propre.is_empty() {
+                            b.retirer("comments");
+                        } else {
+                            b.set("comments", propre);
+                        }
+                    }
+                }
+                Ok(Resultat::default())
+            }
             Commande::Lot { commandes, .. } => {
                 let mut r = Resultat::default();
                 for c in commandes {
@@ -1340,6 +1383,59 @@ fn appliquer_noms(copie: &mut Document, table: &std::collections::HashMap<String
     }
 }
 
+/// Applique une liste de remplacements `($variable, valeur)` (triés par longueur décroissante pour éviter qu'un
+/// préfixe comme `$mat` ne morde sur `$mat_top`).
+pub fn substituer_vars(s: &str, vars: &[(String, String)]) -> String {
+    if vars.is_empty() || !s.contains('$') {
+        return s.to_string();
+    }
+    let mut out = s.to_string();
+    for (a, b) in vars {
+        if out.contains(a.as_str()) {
+            out = out.replace(a.as_str(), b);
+        }
+    }
+    out
+}
+
+/// Calcule la table des paramètres `($variable, valeur)` actifs dans une `func_instance` `e` qui instancie `idoc` :
+/// d'abord les `replace*` portés par `e` (avec substitution des variables `externes` héritées d'une instance parente),
+/// puis les valeurs par défaut déclarées par `func_instance_parms` dans `idoc`. Triée par longueur décroissante.
+pub fn parametres_instance(e: &Entite, idoc: &Document, externes: &[(String, String)]) -> Vec<(String, String)> {
+    let mut table: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    // 1. défauts de func_instance_parms : `"parm1" "$var type [defaut]"`
+    for x in idoc.entites() {
+        if !x.classe().eq_ignore_ascii_case("func_instance_parms") {
+            continue;
+        }
+        for (k, v) in &x.cles {
+            if !k.to_ascii_lowercase().starts_with("parm") {
+                continue;
+            }
+            let mut it = v.trim().splitn(3, char::is_whitespace);
+            let Some(nom) = it.next().filter(|n| n.starts_with('$')) else { continue };
+            let _ty = it.next();
+            if let Some(def) = it.next().map(str::trim).filter(|s| !s.is_empty()) {
+                table.entry(nom.to_string()).or_insert_with(|| substituer_vars(def, externes));
+            }
+        }
+    }
+    // 2. remplacements explicites sur la func_instance (replace01, replace02…) : l'emportent sur les défauts
+    for (k, v) in &e.cles {
+        if !k.to_ascii_lowercase().starts_with("replace") {
+            continue;
+        }
+        if let Some((a, b)) = v.trim().split_once(' ') {
+            if a.starts_with('$') {
+                table.insert(a.to_string(), substituer_vars(b.trim(), externes));
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = table.into_iter().collect();
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
 fn fondre_instance(tx: &mut Tx, entite: u64, vmf: &str) -> Res<Resultat> {
     let e = tx.doc().entite(entite).ok_or_else(|| hm_langue::tr!("entité {entite} introuvable", "entity {entite} not found"))?.clone();
     if !e.classe().eq_ignore_ascii_case("func_instance") {
@@ -1359,21 +1455,27 @@ fn fondre_instance(tx: &mut Tx, entite: u64, vmf: &str) -> Res<Resultat> {
             .collect();
         appliquer_noms(&mut frag, &table);
     }
-    // paramètres : « $variable valeur » dans replace01, replace02…
-    let remplacements: Vec<(String, String)> = e
-        .cles
-        .iter()
-        .filter(|(k, _)| k.to_ascii_lowercase().starts_with("replace"))
-        .filter_map(|(_, v)| v.trim().split_once(' ').map(|(a, b)| (a.to_string(), b.trim().to_string())))
-        .filter(|(a, _)| a.starts_with('$'))
-        .collect();
+    // paramètres : « $variable valeur » dans replace01, replace02… et défauts de func_instance_parms
+    let remplacements = parametres_instance(&e, &frag, &[]);
     if !remplacements.is_empty() {
         for x in frag.entites.values_mut() {
             for (_, v) in x.cles.iter_mut().chain(x.sorties.iter_mut().flatten()) {
-                for (a, b) in &remplacements {
-                    if v.contains(a.as_str()) {
-                        *v = v.replace(a.as_str(), b);
+                if v.contains('$') {
+                    *v = substituer_vars(v, &remplacements);
+                }
+            }
+            for s in &mut x.solides {
+                for f in &mut s.faces {
+                    if f.materiau.contains('$') {
+                        f.materiau = substituer_vars(&f.materiau, &remplacements);
                     }
+                }
+            }
+        }
+        for s in frag.solides.values_mut() {
+            for f in &mut s.faces {
+                if f.materiau.contains('$') {
+                    f.materiau = substituer_vars(&f.materiau, &remplacements);
                 }
             }
         }

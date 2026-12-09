@@ -50,18 +50,64 @@ pub fn noms_soundscript(texte: &str) -> Vec<String> {
 /// Les sons d'un fichier de soundscripts avec le premier fichier qu'ils jouent (`wave`, relatif à `sound/`, sans les
 /// caractères de réglage du début comme `)` ou `^`).
 pub fn entrees_soundscript(texte: &str) -> Vec<(String, Option<String>)> {
+    waves_soundscript(texte).into_iter().map(|(nom, mut w)| (nom, if w.is_empty() { None } else { Some(w.remove(0)) })).collect()
+}
+
+fn nettoyer_wave(w: &str) -> String {
+    w.trim_start_matches(|c: char| ")^*#@<>!?$&~`+%".contains(c)).replace('\\', "/")
+}
+
+/// Tous les fichiers `wave` (relatifs à `sound/`) de chaque entrée d'un fichier de soundscripts.
+pub fn waves_soundscript(texte: &str) -> Vec<(String, Vec<String>)> {
     let m = mots(texte);
     let mut profondeur = 0usize;
-    let mut v: Vec<(String, Option<String>)> = Vec::new();
+    let mut v: Vec<(String, Vec<String>)> = Vec::new();
     for (i, x) in m.iter().enumerate() {
         match x.as_str() {
             "{" => profondeur += 1,
             "}" => profondeur = profondeur.saturating_sub(1),
-            _ if profondeur == 0 && m.get(i + 1).map(String::as_str) == Some("{") => v.push((x.clone(), None)),
+            _ if profondeur == 0 && m.get(i + 1).map(String::as_str) == Some("{") => v.push((x.clone(), Vec::new())),
             _ if profondeur > 0 && x.eq_ignore_ascii_case("wave") => {
                 if let (Some(last), Some(w)) = (v.last_mut(), m.get(i + 1)) {
-                    if last.1.is_none() && w != "{" {
-                        last.1 = Some(w.trim_start_matches(|c: char| ")^*#@<>!?$&~`+%".contains(c)).replace('\\', "/"));
+                    if w != "{" && w != "}" {
+                        let p = nettoyer_wave(w);
+                        if !p.is_empty() && !last.1.contains(&p) {
+                            last.1.push(p);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    v
+}
+
+/// Chaque soundscape d'un fichier `soundscapes_*.txt` : `(nom, fichiers wave, autres soundscapes joués)`.
+pub fn entrees_soundscape(texte: &str) -> Vec<(String, Vec<String>, Vec<String>)> {
+    let m = mots(texte);
+    let mut profondeur = 0usize;
+    let mut v: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    for (i, x) in m.iter().enumerate() {
+        match x.as_str() {
+            "{" => profondeur += 1,
+            "}" => profondeur = profondeur.saturating_sub(1),
+            _ if profondeur == 0 && m.get(i + 1).map(String::as_str) == Some("{") => v.push((x.clone(), Vec::new(), Vec::new())),
+            _ if profondeur > 0 && x.eq_ignore_ascii_case("wave") => {
+                if let (Some(last), Some(w)) = (v.last_mut(), m.get(i + 1)) {
+                    if w != "{" && w != "}" {
+                        let p = nettoyer_wave(w);
+                        if !p.is_empty() && !last.1.contains(&p) {
+                            last.1.push(p);
+                        }
+                    }
+                }
+            }
+            _ if profondeur > 0 && x.eq_ignore_ascii_case("name") => {
+                // `playsoundscape { "name" "Autre.Soundscape" }`
+                if let (Some(last), Some(n)) = (v.last_mut(), m.get(i + 1)) {
+                    if n != "{" && n != "}" && !last.2.contains(n) {
+                        last.2.push(n.clone());
                     }
                 }
             }
@@ -87,5 +133,9 @@ mod tests {
         assert_eq!(e, [("Weapon_Pistol.Single".to_string(), Some("weapons/pistol/pistol_fire2.wav".to_string())), ("Door.Open".to_string(), Some("doors/door1.wav".to_string()))]);
         let m = "game_sounds_manifest\n{\n\t\"precache_file\" \"scripts/game_sounds.txt\"\n\t\"preload_file\" \"scripts\\game_sounds_world.txt\" // x\n}";
         assert_eq!(super::fichiers_du_manifeste(m), ["scripts/game_sounds.txt", "scripts/game_sounds_world.txt"]);
+        let w = super::waves_soundscript("\"Multi\"\n{\n\t\"rndwave\"\n\t{\n\t\t\"wave\" \")a/one.wav\"\n\t\t\"wave\" \"^a/two.wav\"\n\t}\n}");
+        assert_eq!(w, [("Multi".to_string(), vec!["a/one.wav".to_string(), "a/two.wav".to_string()])]);
+        let sc = super::entrees_soundscape("\"Map.Hall\"\n{\n\t\"playlooping\" { \"wave\" \"ambient/hall.wav\" }\n\t\"playsoundscape\" { \"name\" \"Map.Base\" }\n}");
+        assert_eq!(sc, [("Map.Hall".to_string(), vec!["ambient/hall.wav".to_string()], vec!["Map.Base".to_string()])]);
     }
 }

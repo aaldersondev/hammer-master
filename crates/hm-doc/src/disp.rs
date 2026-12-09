@@ -2,6 +2,8 @@
 //! valeurs, et ses opérations : créer (puissance 2 à 4, face à quatre côtés), sculpter (relever, abaisser, lisser),
 //! peindre l'alpha, coudre les bords communs. Les points suivent la convention de `hm-geom` : lignes du coin le plus
 //! proche de `startposition` vers le coin suivant du polygone, colonnes vers le coin précédent.
+use std::collections::HashMap;
+
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
@@ -218,8 +220,13 @@ impl Disp {
             if w <= 0.0 {
                 continue;
             }
+            let dir = if self.subdiv && self.normales_decalage[x].length_squared() > 0.5 {
+                self.normales_decalage[x].normalize()
+            } else {
+                normale
+            };
             match pinceau {
-                Pinceau::Relever { hauteur } => nouveaux[x] = monde[x] + normale * hauteur * w,
+                Pinceau::Relever { hauteur } => nouveaux[x] = monde[x] + dir * hauteur * w,
                 Pinceau::Lisser { force } => {
                     let (i, j) = (x / k, x % k);
                     let mut s = DVec3::ZERO;
@@ -233,7 +240,7 @@ impl Disp {
                     }
                     // seulement le long de la normale : le lissage ne fait pas glisser la grille
                     let moy = s / n;
-                    nouveaux[x] = monde[x] + normale * normale.dot(moy - monde[x]) * force.clamp(0.0, 1.0) * w;
+                    nouveaux[x] = monde[x] + dir * dir.dot(moy - monde[x]) * force.clamp(0.0, 1.0) * w;
                 }
                 Pinceau::Alpha { valeur, force } => {
                     let a = self.alphas[x] + (valeur.clamp(0.0, 255.0) - self.alphas[x]) * force.clamp(0.0, 1.0) * w;
@@ -258,6 +265,177 @@ impl Disp {
         }
         change
     }
+}
+
+/// Subdivision Catmull-Clark d'un ensemble de displacements voisins : lisse leurs faces de base en une surface
+/// arrondie continue, et écrit le résultat dans `offsets`, `offset_normals` et `subdiv = 1` (les hauteurs déjà
+/// sculptées dans `normals`/`distances` restent par-dessus). Les sommets confondus (à moins de 0,1 u) sont soudés ;
+/// les coins ouverts (une seule face incidente sur le bord) restent figés pour raccorder sans fente aux brosses
+/// voisines. Rend les indices des faces reliées et modifiées.
+pub fn subdiviser(entrees: &mut [(Disp, Vec<DVec3>, DVec3)]) -> Result<Vec<usize>, String> {
+    if entrees.len() < 2 {
+        return Err(hm_langue::t("au moins deux displacements sont nécessaires pour subdiviser").into());
+    }
+    let puissance_max = entrees.iter().map(|(d, _, _)| d.puissance).max().unwrap();
+    let mut sommets: Vec<DVec3> = Vec::new();
+    let mut souder = |p: DVec3| -> usize {
+        if let Some(i) = sommets.iter().position(|q| (*q - p).length() < 0.1) {
+            i
+        } else {
+            sommets.push(p);
+            sommets.len() - 1
+        }
+    };
+    let mut quads: Vec<[usize; 4]> = Vec::with_capacity(entrees.len());
+    for (d, poly, n) in entrees.iter() {
+        let c = d.coins(poly).ok_or_else(|| hm_langue::t("displacement illisible").to_string())?;
+        quads.push(std::array::from_fn(|m| souder(c[m] + *n * d.elevation)));
+    }
+    let cle = |a: usize, b: usize| if a < b { (a, b) } else { (b, a) };
+    let mut compte_arete: HashMap<(usize, usize), usize> = HashMap::new();
+    for q in &quads {
+        for m in 0..4 {
+            *compte_arete.entry(cle(q[m], q[(m + 1) % 4])).or_insert(0) += 1;
+        }
+    }
+    let liees: Vec<usize> = quads
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| (0..4).any(|m| compte_arete[&cle(q[m], q[(m + 1) % 4])] >= 2))
+        .map(|(i, _)| i)
+        .collect();
+    if liees.is_empty() {
+        return Err(hm_langue::t("ces displacements n'ont pas de bord commun").into());
+    }
+    let mut grilles: Vec<Vec<usize>> = (0..quads.len()).map(|i| vec![i]).collect();
+    let mut cote = 1usize;
+    for _ in 0..puissance_max {
+        let n_v = sommets.len();
+        let n_q = quads.len();
+        let pts_face: Vec<DVec3> = quads.iter().map(|q| (sommets[q[0]] + sommets[q[1]] + sommets[q[2]] + sommets[q[3]]) * 0.25).collect();
+        let mut arete_id: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut aretes: Vec<(usize, usize)> = Vec::new();
+        let mut arete_faces: Vec<Vec<usize>> = Vec::new();
+        let mut faces_v: Vec<Vec<usize>> = vec![Vec::new(); n_v];
+        let mut aretes_v: Vec<Vec<usize>> = vec![Vec::new(); n_v];
+        for (qi, q) in quads.iter().enumerate() {
+            for m in 0..4 {
+                faces_v[q[m]].push(qi);
+                let c = cle(q[m], q[(m + 1) % 4]);
+                let id = *arete_id.entry(c).or_insert_with(|| {
+                    let i = aretes.len();
+                    aretes.push(c);
+                    arete_faces.push(Vec::new());
+                    aretes_v[c.0].push(i);
+                    aretes_v[c.1].push(i);
+                    i
+                });
+                arete_faces[id].push(qi);
+            }
+        }
+        let pts_arete: Vec<DVec3> = aretes
+            .iter()
+            .zip(&arete_faces)
+            .map(|(&(u, v), fs)| {
+                if fs.len() == 2 {
+                    (sommets[u] + sommets[v] + pts_face[fs[0]] + pts_face[fs[1]]) * 0.25
+                } else {
+                    (sommets[u] + sommets[v]) * 0.5
+                }
+            })
+            .collect();
+        let mut nouv_sommets: Vec<DVec3> = Vec::with_capacity(n_v + n_q + aretes.len());
+        for v in 0..n_v {
+            let bords: Vec<usize> = aretes_v[v].iter().copied().filter(|&e| arete_faces[e].len() != 2).collect();
+            let p = if bords.is_empty() {
+                let nf = faces_v[v].len();
+                let ne = aretes_v[v].len();
+                if nf == ne && nf >= 3 {
+                    let q_moy = faces_v[v].iter().fold(DVec3::ZERO, |s, &f| s + pts_face[f]) / nf as f64;
+                    let r_moy = aretes_v[v].iter().fold(DVec3::ZERO, |s, &e| {
+                        let (a, b) = aretes[e];
+                        s + (sommets[a] + sommets[b]) * 0.5
+                    }) / ne as f64;
+                    (q_moy + r_moy * 2.0 + sommets[v] * (nf as f64 - 3.0)) / nf as f64
+                } else {
+                    sommets[v]
+                }
+            } else if faces_v[v].len() == 1 || bords.len() != 2 {
+                sommets[v]
+            } else {
+                let autre = |e: usize| if aretes[e].0 == v { aretes[e].1 } else { aretes[e].0 };
+                (sommets[autre(bords[0])] + sommets[autre(bords[1])]) * 0.125 + sommets[v] * 0.75
+            };
+            nouv_sommets.push(p);
+        }
+        nouv_sommets.extend_from_slice(&pts_face);
+        nouv_sommets.extend_from_slice(&pts_arete);
+        let mut nouv_quads: Vec<[usize; 4]> = Vec::with_capacity(n_q * 4);
+        for (qi, q) in quads.iter().enumerate() {
+            let vf = n_v + qi;
+            let e01 = n_v + n_q + arete_id[&cle(q[0], q[1])];
+            let e12 = n_v + n_q + arete_id[&cle(q[1], q[2])];
+            let e23 = n_v + n_q + arete_id[&cle(q[2], q[3])];
+            let e30 = n_v + n_q + arete_id[&cle(q[3], q[0])];
+            nouv_quads.push([q[0], e01, vf, e30]);
+            nouv_quads.push([e01, q[1], e12, vf]);
+            nouv_quads.push([vf, e12, q[2], e23]);
+            nouv_quads.push([e30, vf, e23, q[3]]);
+        }
+        let ns = cote * 2;
+        for g in &mut grilles {
+            let mut ng = vec![0usize; ns * ns];
+            for qi in 0..cote {
+                for qj in 0..cote {
+                    let old = g[qi * cote + qj];
+                    ng[(2 * qi) * ns + (2 * qj)] = 4 * old;
+                    ng[(2 * qi + 1) * ns + (2 * qj)] = 4 * old + 1;
+                    ng[(2 * qi + 1) * ns + (2 * qj + 1)] = 4 * old + 2;
+                    ng[(2 * qi) * ns + (2 * qj + 1)] = 4 * old + 3;
+                }
+            }
+            *g = ng;
+        }
+        cote = ns;
+        sommets = nouv_sommets;
+        quads = nouv_quads;
+    }
+    // normales lisses partagées sur le maillage soudé (sens horaire des polygones vbsp : (d - b) × (c - a))
+    let mut normales_v = vec![DVec3::ZERO; sommets.len()];
+    for q in &quads {
+        let nq = (sommets[q[3]] - sommets[q[1]]).cross(sommets[q[2]] - sommets[q[0]]);
+        for &v in q {
+            normales_v[v] += nq;
+        }
+    }
+    let arrondir = |v: DVec3| DVec3::new((v.x * 1e4).round() / 1e4, (v.y * 1e4).round() / 1e4, (v.z * 1e4).round() / 1e4);
+    for &f in &liees {
+        let (d, poly, n) = &mut entrees[f];
+        let Some((plat, _)) = d.points(poly, *n) else { continue };
+        let k = d.cote();
+        let pas = 1usize << (puissance_max - d.puissance);
+        let g = &grilles[f];
+        for i in 0..k {
+            let gi = i * pas;
+            for j in 0..k {
+                let gj = j * pas;
+                let v = match (gi == cote, gj == cote) {
+                    (false, false) => quads[g[gi * cote + gj]][0],
+                    (true, false) => quads[g[(cote - 1) * cote + gj]][1],
+                    (true, true) => quads[g[(cote - 1) * cote + (cote - 1)]][2],
+                    (false, true) => quads[g[gi * cote + (cote - 1)]][3],
+                };
+                let x = i * k + j;
+                d.decalages[x] = arrondir(sommets[v] - (plat[x] + *n * d.elevation));
+                d.normales_decalage[x] = normales_v[v].normalize_or(*n);
+            }
+        }
+        d.subdiv = true;
+        if let Some((_, m)) = d.points(poly, *n) {
+            d.etiqueter(&m);
+        }
+    }
+    Ok(liees)
 }
 
 /// Le premier point d'un displacement que touche le rayon `o + t·d` : (point, normale de la face, face). Calcul sur

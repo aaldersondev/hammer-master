@@ -15,6 +15,8 @@ pub mod difference;
 /// Fichiers qu'un BSP doit embarquer : ceux que les joueurs n'ont pas (partagé par la fenêtre et le MCP).
 pub mod embarque;
 pub mod mesure;
+/// Simulation physique de props (chute, empilement, collisions contre brosses, displacements et props).
+pub mod physique;
 /// Propper++ : des brosses en un modèle (SMD, collision, QC, VMT de modèle).
 pub mod propper;
 /// Semer des entités au pinceau (« Sprinkle » de Hammer++, types au même format).

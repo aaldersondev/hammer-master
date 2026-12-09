@@ -2,7 +2,7 @@
 //! vers un fil de travail qui a ses propres fichiers du jeu et le FGD ; il rend les problèmes (comme Alt+P) et les
 //! budgets. La barre d'état donne le nombre d'erreurs et le budget le plus plein ; un clic montre la liste dans
 //! l'onglet Vérification, et tant qu'il est ouvert les objets en erreur sont entourés de rouge dans les vues (pas
-//! en dehors : Hammer n'en dessine pas, et ces cadres traversent les murs ; signalé à l'usage le 15/11).
+//! en dehors : Hammer n'en dessine pas, et ces cadres traversent les murs ; signalé par toi le 15/11).
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use hm_edit::verification::{self, Probleme};
 
 struct Travail {
     cle: u64,
+    version: u64,
     doc: std::sync::Arc<hm_doc::Document>,
     chemin: Option<PathBuf>,
     log: Option<PathBuf>,
@@ -25,6 +26,7 @@ struct Travail {
 pub struct Resultat {
     /// La révision de la géométrie validée (`revision_monde`).
     pub cle: u64,
+    pub version: u64,
     pub problemes: Vec<Probleme>,
     pub budgets: Option<Budgets>,
     pub erreur: Option<String>,
@@ -69,7 +71,7 @@ fn lancer_fil(fgd: hm_fgd::Fgd) -> (Sender<Travail>, Receiver<Resultat>) {
             }
             let t0 = Instant::now();
             let (problemes, budgets, erreur, calque) = verification::tout(&t.doc, &fgd, &vfs.as_ref().unwrap().1, t.chemin.as_deref(), t.log.as_deref(), t.calque);
-            if tx_r.send(Resultat { cle: t.cle, problemes, budgets, erreur, duree: t0.elapsed().as_secs_f32(), calque }).is_err() {
+            if tx_r.send(Resultat { cle: t.cle, version: t.version, problemes, budgets, erreur, duree: t0.elapsed().as_secs_f32(), calque }).is_err() {
                 break;
             }
         }
@@ -99,22 +101,30 @@ impl Editeur {
         if self.direct.vue.map_or(true, |(c, _)| c != cle) {
             self.direct.vue = Some((cle, Instant::now()));
         }
+        let mut recu = None;
         if let Some((_, rx)) = &self.direct.fil {
             while let Ok(r) = rx.try_recv() {
-                if self.mesures.is_some() {
-                    let mut par: std::collections::BTreeMap<&str, usize> = Default::default();
-                    for p in &r.problemes {
-                        *par.entry(p.genre.as_str()).or_default() += 1;
-                    }
-                    eprintln!("[mesure] validation en direct : {:.2} s, {} problème(s) : {par:?}", r.duree, r.problemes.len());
-                }
-                self.direct.en_cours = false;
-                // le calque change la géométrie dessinée
-                if r.calque.is_some() || self.direct.resultat.as_ref().map_or(false, |x| x.calque.is_some()) {
-                    self.version_geo = None;
-                }
-                self.direct.resultat = Some(r);
+                recu = Some(r);
             }
+        }
+        if let Some(r) = recu {
+            if self.mesures.is_some() {
+                let mut par: std::collections::BTreeMap<&str, usize> = Default::default();
+                for p in &r.problemes {
+                    *par.entry(p.genre.as_str()).or_default() += 1;
+                }
+                eprintln!("[mesure] validation en direct : {:.2} s, {} problème(s) : {par:?}", r.duree, r.problemes.len());
+            }
+            self.direct.en_cours = false;
+            // le calque change la géométrie dessinée
+            if r.calque.is_some() || self.direct.resultat.as_ref().map_or(false, |x| x.calque.is_some()) {
+                self.version_geo = None;
+            }
+            // si la liste de l'onglet Vérification a déjà été affichée, elle se met à jour automatiquement (ex. après Ctrl+Z)
+            if self.verification.liste.is_some() && r.version == self.session.version() {
+                self.montrer_verification(r.problemes.clone(), r.budgets.clone(), r.erreur.clone(), r.version);
+            }
+            self.direct.resultat = Some(r);
         }
         let (c, depuis) = self.direct.vue.unwrap();
         if !self.direct.en_cours && self.direct.envoyee != Some(c) && self.geste.is_none() && self.revision_monde > 0 {
@@ -122,7 +132,7 @@ impl Editeur {
                 if self.direct.fil.is_none() {
                     self.direct.fil = Some(lancer_fil(self.fgd.clone()));
                 }
-                let t = Travail { cle: c, doc: self.session.doc_partage(), chemin: self.session.chemin().map(PathBuf::from), log: self.log_compile(), gameinfo: self.gameinfo.clone(), calque: self.direct.calque };
+                let t = Travail { cle: c, version: self.session.version(), doc: self.session.doc_partage(), chemin: self.session.chemin().map(PathBuf::from), log: self.log_compile(), gameinfo: self.gameinfo.clone(), calque: self.direct.calque };
                 if self.direct.fil.as_ref().unwrap().0.send(t).is_ok() {
                     self.direct.en_cours = true;
                     self.direct.envoyee = Some(c);
@@ -194,8 +204,8 @@ impl Editeur {
         }
         ui.separator();
         if clic {
-            let (p, b, err) = (r.problemes.clone(), r.budgets.clone(), r.erreur.clone());
-            self.montrer_verification(p, b, err);
+            let (p, b, err, ver) = (r.problemes.clone(), r.budgets.clone(), r.erreur.clone(), r.version);
+            self.montrer_verification(p, b, err, ver);
             self.montrer_onglet(Onglet::Verification);
         }
     }

@@ -141,8 +141,8 @@ impl Vfs {
                 self.add_dir(&p);
             }
         }
-        // Garry's Mod : les jeux qu'il monte lui-même (son gameinfo renvoie à cfg/mount.cfg), après son contenu
-        if here.join("cfg/mountdepots.txt").is_file() {
+        // Garry's Mod : les jeux qu'il monte lui-même (cfg/mountdepots.txt + cfg/mount.cfg), après son contenu
+        if here.join("cfg/mountdepots.txt").is_file() || here.join("cfg/mount.cfg").is_file() {
             for p in crate::jeu::jeux_montes(root, &crate::jeu::dossiers_communs(root)) {
                 if p.is_dir() {
                     self.add_dir(&p);

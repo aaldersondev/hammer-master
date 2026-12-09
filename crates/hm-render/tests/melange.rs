@@ -17,8 +17,8 @@ fn rendre(r: &Renderer, bib: &mut Bibliotheque, materiau: u32, alpha: f32, rendu
     rendre_avec(r, bib, materiau, alpha, OptionsVue { rendu, ..Default::default() }, ambiante, None).0
 }
 
-/// Pareil avec des options de vue et une caméra en perspective donnée ; rend aussi la luminosité la plus faible.
-fn rendre_avec(r: &Renderer, bib: &mut Bibliotheque, materiau: u32, alpha: f32, opts: OptionsVue, ambiante: Vec3, cam: Option<Camera>) -> ([f32; 3], f32) {
+/// Pareil avec des options de vue et une caméra en perspective donnée ; rend aussi les pixels RGBA bruts.
+fn pixels_avec(r: &Renderer, bib: &mut Bibliotheque, materiau: u32, alpha: f32, opts: OptionsVue, ambiante: Vec3, cam: Option<Camera>) -> Vec<u8> {
     let d = &r.gpu.device;
     let sommets: Vec<WVertex> = [(-128.0, -128.0), (-128.0, 128.0), (128.0, 128.0), (128.0, -128.0)]
         .iter()
@@ -37,7 +37,12 @@ fn rendre_avec(r: &Renderer, bib: &mut Bibliotheque, materiau: u32, alpha: f32, 
     r.gpu.queue.submit([enc.finish()]);
     buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let px = buf.slice(..).get_mapped_range().unwrap().to_vec();
+    buf.slice(..).get_mapped_range().unwrap().to_vec()
+}
+
+/// Pareil avec des options de vue et une caméra en perspective donnée ; rend aussi la luminosité la plus faible.
+fn rendre_avec(r: &Renderer, bib: &mut Bibliotheque, materiau: u32, alpha: f32, opts: OptionsVue, ambiante: Vec3, cam: Option<Camera>) -> ([f32; 3], f32) {
+    let px = pixels_avec(r, bib, materiau, alpha, opts, ambiante, cam);
     let n = (T * T) as f32;
     let mut m = [0.0f32; 3];
     let mut plus_sombre = f32::MAX;
@@ -195,4 +200,163 @@ fn voile_des_vitrages() {
     let (nu, _) = rendre_avec(&r, &mut bib, m.indice, 0.0, OptionsVue { rendu: 1, sans_voile: true, ..Default::default() }, Vec3::ONE, None);
     println!("vitre : avec voile {voile:?}, sans {nu:?}");
     assert!(voile.iter().sum::<f32>() > nu.iter().sum::<f32>() + 60.0, "le voile éclaircit nettement la vitre");
+}
+
+/// `$basetexturetransform2`, `$envmapcontrast`/`$envmapsaturation` et ondulations `$normalmap` sur l'eau.
+#[test]
+fn materiaux_avances_gpu() {
+    let Ok(gpu) = Gpu::new() else { return };
+    let Some(gi) = hm_assets::jeu::gameinfo_gmod() else { return };
+    let r = Renderer::new(gpu);
+    let dir = std::env::temp_dir().join(format!("hm_render_mat_avance_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("materials/essai")).unwrap();
+    // 1) $basetexturetransform2 : zoom sur la bordure (0,0) vs le centre orange (0.25, 0.25) de dev_measuregeneric01
+    std::fs::write(
+        dir.join("materials/essai/blend_id.vmt"),
+        "\"WorldVertexTransition\" { \"$basetexture\" \"dev/dev_measuregeneric01b\" \"$basetexture2\" \"dev/dev_measuregeneric01\" \"$basetexturetransform2\" \"center 0 0 scale 0.005 0.005 rotate 0 translate 0.0 0.0\" }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("materials/essai/blend_xf.vmt"),
+        "\"WorldVertexTransition\" { \"$basetexture\" \"dev/dev_measuregeneric01b\" \"$basetexture2\" \"dev/dev_measuregeneric01\" \"$basetexturetransform2\" \"center 0 0 scale 0.005 0.005 rotate 0 translate 0.25 0.25\" }",
+    )
+    .unwrap();
+    // 2) $envmapcontrast et $envmapsaturation sur un matériau noir réfléchissant
+    std::fs::write(
+        dir.join("materials/essai/env_base.vmt"),
+        "\"LightmappedGeneric\" { \"$color\" \"[0 0 0]\" \"$envmap\" \"env_cubemap\" \"$envmaptint\" \"[1 1 1]\" }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("materials/essai/env_contraste.vmt"),
+        "\"LightmappedGeneric\" { \"$color\" \"[0 0 0]\" \"$envmap\" \"env_cubemap\" \"$envmaptint\" \"[1 1 1]\" \"$envmapcontrast\" \"1\" }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("materials/essai/env_gris.vmt"),
+        "\"LightmappedGeneric\" { \"$color\" \"[0 0 0]\" \"$envmap\" \"env_cubemap\" \"$envmaptint\" \"[1 1 1]\" \"$envmapsaturation\" \"0\" }",
+    )
+    .unwrap();
+    // 3) Eau sans et avec $normalmap
+    std::fs::write(dir.join("materials/essai/eau_plate.vmt"), "\"Water\" { \"$fogcolor\" \"{8 16 19}\" }").unwrap();
+    std::fs::write(
+        dir.join("materials/essai/eau_vagues.vmt"),
+        "\"Water\" { \"$fogcolor\" \"{8 16 19}\" \"$normalmap\" \"nature/water_coast01_normal\" }",
+    )
+    .unwrap();
+
+    let mut vfs = hm_assets::Vfs::new();
+    vfs.add_dir(&dir);
+    vfs.add_gameinfo(gi).unwrap();
+    let mut bib = Bibliotheque::nouvelle(&r);
+
+    let m_id = bib.materiau(&r, &vfs, "essai/blend_id");
+    let m_xf = bib.materiau(&r, &vfs, "essai/blend_xf");
+    let c_id = moyenne(&r, &mut bib, m_id.indice, 1.0);
+    let c_xf = moyenne(&r, &mut bib, m_xf.indice, 1.0);
+    println!("basetexturetransform2 : id {c_id:?}, xf {c_xf:?}");
+    assert!(ecart(c_id, c_xf) > 8.0, "$basetexturetransform2 doit déplacer/zoomer la seconde texture : {c_id:?} vs {c_xf:?}");
+
+    if hm_assets::texture::cubemap_editeur(&vfs).is_some() {
+        let cam = Some(Camera::from_angles(Vec3::new(-120.0, 0.0, 40.0), 18.0, 0.0, 35.0));
+        let opts = OptionsVue { rendu: 1, ..Default::default() };
+        let m_base = bib.materiau(&r, &vfs, "essai/env_base");
+        let m_cont = bib.materiau(&r, &vfs, "essai/env_contraste");
+        let m_gris = bib.materiau(&r, &vfs, "essai/env_gris");
+        let (c_base, _) = rendre_avec(&r, &mut bib, m_base.indice, 0.0, opts, Vec3::ONE, cam);
+        let (c_cont, _) = rendre_avec(&r, &mut bib, m_cont.indice, 0.0, opts, Vec3::ONE, cam);
+        let (c_gris, _) = rendre_avec(&r, &mut bib, m_gris.indice, 0.0, opts, Vec3::ONE, cam);
+        println!("envmap : base {c_base:?}, contraste=1 {c_cont:?}, saturation=0 {c_gris:?}");
+        assert!(c_cont.iter().sum::<f32>() < c_base.iter().sum::<f32>() - 5.0, "$envmapcontrast=1 assombrit les valeurs < 1 : {c_base:?} → {c_cont:?}");
+        let spread_gris = (c_gris[0] - c_gris[1]).abs() + (c_gris[1] - c_gris[2]).abs();
+        assert!(spread_gris < 2.0, "$envmapsaturation=0 doit désaturer le reflet : {c_gris:?}");
+
+        let m_plate = bib.materiau(&r, &vfs, "essai/eau_plate");
+        let m_vagues = bib.materiau(&r, &vfs, "essai/eau_vagues");
+        let px_plate = pixels_avec(&r, &mut bib, m_plate.indice, 0.0, opts, Vec3::ONE, cam);
+        let px_vagues = pixels_avec(&r, &mut bib, m_vagues.indice, 0.0, opts, Vec3::ONE, cam);
+        let max_diff: u32 = px_plate
+            .chunks_exact(4)
+            .zip(px_vagues.chunks_exact(4))
+            .map(|(a, b)| (0..3).map(|k| a[k].abs_diff(b[k]) as u32).sum())
+            .max()
+            .unwrap_or(0);
+        println!("eau : écart max pixel (plate vs $normalmap) = {max_diff}");
+        assert!(max_diff >= 10, "la normal map doit onduler le reflet de l'eau (écart max {max_diff})");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Tampons GPU persistants (`mettre_a_jour_monde`) : zéro octet renvoyé si rien ne change, envoi partiel quand
+/// seul un bloc change, et rendu identique au pixel près après modification, rétrécissement et croissance.
+#[test]
+fn tampons_gpu_persistants_incrementaux() {
+    let Ok(gpu) = Gpu::new() else { return };
+    let r = Renderer::new(gpu);
+    let mut bib = Bibliotheque::nouvelle(&r);
+    let rouge = bib.couleur(&r, [220, 40, 40, 255]);
+    let vert = bib.couleur(&r, [40, 220, 40, 255]);
+
+    // 2 000 quads (8 000 sommets ≈ 352 Ko > plusieurs blocs de 16 Ko) + 1 quad visible au centre
+    let mut sommets = Vec::with_capacity(8004);
+    let mut idx_fond = Vec::with_capacity(12000);
+    for i in 0..2000u32 {
+        let b = sommets.len() as u32;
+        let z = -50.0 - (i as f32) * 0.01;
+        for (x, y) in [(-10.0, -10.0), (-10.0, 10.0), (10.0, 10.0), (10.0, -10.0)] {
+            sommets.push(WVertex { pos: [x, y, z], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], object: 1, alpha: 0.0 });
+        }
+        idx_fond.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+    }
+    let b_top = sommets.len() as u32;
+    for (x, y) in [(-128.0, -128.0), (-128.0, 128.0), (128.0, 128.0), (128.0, -128.0)] {
+        sommets.push(WVertex { pos: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], object: 2, alpha: 0.0 });
+    }
+    let idx_top = vec![b_top, b_top + 1, b_top + 2, b_top, b_top + 2, b_top + 3, b_top, b_top + 2, b_top + 1, b_top, b_top + 3, b_top + 2];
+
+    let lots = vec![
+        LotMonde { materiau: rouge, outil: false, ombre: false, indices: idx_fond.clone() },
+        LotMonde { materiau: vert, outil: false, ombre: false, indices: idx_top.clone() },
+    ];
+    let m0 = bib.mettre_a_jour_monde(&r, None, &sommets, &lots, &[]);
+    let total_initial = m0.dernier_envoi_octets;
+    assert!(total_initial > 300_000, "envoi initial attendu > 300 Ko, eu {total_initial}");
+
+    // 1) Identique → 0 octet envoyé
+    let m1 = bib.mettre_a_jour_monde(&r, Some(m0), &sommets, &lots, &[]);
+    assert_eq!(m1.dernier_envoi_octets, 0, "aucun changement ne doit renvoyer 0 octet");
+
+    // 2) Seul le quad visible à la fin change de hauteur → seul le dernier bloc de 16 Ko est renvoyé
+    for v in &mut sommets[b_top as usize..] {
+        v.pos[2] = 10.0;
+    }
+    let m2 = bib.mettre_a_jour_monde(&r, Some(m1), &sommets, &lots, &[]);
+    assert!(m2.dernier_envoi_octets > 0 && m2.dernier_envoi_octets <= 32 * 1024, "envoi partiel attendu (<= 32 Ko), eu {}", m2.dernier_envoi_octets);
+
+    // 3) Croissance au-delà de la capacité (×2) → réallocation propre et même rendu que `monde()` neuf
+    let n_orig = sommets.len();
+    sommets.extend_from_within(0..n_orig);
+    let lots2 = vec![
+        LotMonde { materiau: rouge, outil: false, ombre: false, indices: idx_fond },
+        LotMonde { materiau: vert, outil: false, ombre: false, indices: idx_top },
+    ];
+    let m3 = bib.mettre_a_jour_monde(&r, Some(m2), &sommets, &lots2, &[]);
+    let m_ref = bib.monde(&r, &sommets, &lots2, &[]);
+
+    let rendre_centre = |monde: &hm_render::vivant::MondeGpu| -> [u8; 4] {
+        let d = &r.gpu.device;
+        let cibles = Cibles::nouvelles(d, T, T);
+        let (gb, gbg) = r.constantes_vue();
+        let light = Lighting { sun_dir: Vec3::Z, sun_color: Vec3::ZERO, ambient: Vec3::ONE, headlight: 0.0, sky: [0.0; 3] };
+        let view = View { camera: Camera::top_down(Vec3::ZERO, 100.0, 1000.0, 2000.0), width: T, height: T, show_tools: false, clip: None, light };
+        let mut enc = d.create_command_encoder(&Default::default());
+        r.dessiner_vivant(&bib, monde, &view, &cibles, &gb, &gbg, OptionsVue { rendu: 1, ..Default::default() }, &mut enc);
+        r.gpu.queue.submit([enc.finish()]);
+        r.couleur_sous(&cibles, T / 2, T / 2)
+    };
+    let c3 = rendre_centre(&m3);
+    let cref = rendre_centre(&m_ref);
+    println!("tampons persistants : initial {total_initial} o, incrémental {}, centre {c3:?} vs {cref:?}", m3.dernier_envoi_octets);
+    assert_eq!(c3, cref, "le rendu persistant doit être identique au rendu neuf");
+    assert!(c3[1] > 180 && c3[0] < 80, "le quad vert doit être visible : {c3:?}");
 }

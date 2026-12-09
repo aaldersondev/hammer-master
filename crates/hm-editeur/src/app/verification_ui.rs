@@ -9,11 +9,12 @@ use hm_edit::verification::{self, Probleme};
 
 #[derive(Default)]
 pub struct EtatVerification {
-    liste: Option<Vec<Probleme>>,
+    pub(super) liste: Option<Vec<Probleme>>,
     choisi: Option<usize>,
     visibles: bool,
     erreur: Option<String>,
     budgets: Option<hm_regles::budgets::Budgets>,
+    pub(super) version: Option<u64>,
 }
 
 impl Editeur {
@@ -22,15 +23,17 @@ impl Editeur {
         let log = self.log_compile();
         let (v, b, e, _) = verification::tout(self.session.doc(), &self.fgd, &self.vfs, self.session.chemin(), log.as_deref(), false);
         self.statut = tr!("vérification : {} problème(s) en {:.1} s", "check: {} problem(s) in {:.1} s", v.len(), t.elapsed().as_secs_f32());
-        self.montrer_verification(v, b, e);
+        let ver = self.session.version();
+        self.montrer_verification(v, b, e, ver);
         self.montrer_onglet(Onglet::Verification);
     }
 
-    pub(super) fn montrer_verification(&mut self, v: Vec<Probleme>, b: Option<hm_regles::budgets::Budgets>, e: Option<String>) {
+    pub(super) fn montrer_verification(&mut self, v: Vec<Probleme>, b: Option<hm_regles::budgets::Budgets>, e: Option<String>, version: u64) {
         self.verification.liste = Some(v);
         self.verification.budgets = b;
         self.verification.erreur = e;
         self.verification.choisi = None;
+        self.verification.version = Some(version);
     }
 
     /// La boîte de l'objet dans les vues (celle du problème, sinon celle de sa forme).
@@ -90,7 +93,13 @@ impl Editeur {
             Some(r) => self.boite_objet(r).is_some(),
         };
         let montres: Vec<usize> = (0..liste.len()).filter(|i| !self.verification.visibles || vus(&liste[*i])).collect();
-        ui.label(tr!("{} problème(s){}", "{} problem(s){}", montres.len(), if montres.len() < liste.len() { tr!(" visibles sur {}", " visible out of {}", liste.len()) } else { String::new() }));
+        let maj = if self.verification.version != Some(self.session.version()) { crate::langue::t(" (mise à jour…)") } else { "" };
+        ui.label(tr!(
+            "{} problème(s){}{maj}",
+            "{} problem(s){}{maj}",
+            montres.len(),
+            if montres.len() < liste.len() { tr!(" visibles sur {}", " visible out of {}", liste.len()) } else { String::new() }
+        ));
         let mut aller = None;
         let place_budgets = if self.verification.budgets.is_some() { 190.0 } else { 0.0 };
         egui::ScrollArea::vertical().id_salt("verification").max_height(ui.available_height() - 40.0 - place_budgets).auto_shrink(false).show(ui, |ui| {

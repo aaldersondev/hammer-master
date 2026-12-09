@@ -46,6 +46,7 @@ mod remarques_ui;
 mod verification_ui;
 mod semis_ui;
 mod sommets_ui;
+mod physique_ui;
 mod propper_ui;
 mod props;
 
@@ -113,6 +114,7 @@ pub struct Editeur {
     rc: Raccourcis,
     gfx: Option<Gfx>,
     geo: Option<Geometrie>,
+    cache_scene: Option<scene::CacheScene>,
     version_geo: Option<u64>,
     /// Révision des filtres de visibilité de la dernière géométrie.
     revision_filtres: u64,
@@ -130,6 +132,8 @@ pub struct Editeur {
     /// Le cordon choisi dans l'onglet Cordon, et celui qu'on renomme.
     cordon_choisi: usize,
     cordon_renommer: Option<(usize, String)>,
+    /// Mode d'édition des boîtes du cordon choisi par poignées dans les vues 2D.
+    editer_cordon: bool,
     /// Navigateur de modèles et son aperçu tournant.
     modeles: crate::modeles::NavModeles,
     apercu: Option<props::Apercu>,
@@ -200,6 +204,7 @@ pub struct Editeur {
     pivot_origine: bool,
     polygone: polygone_ui::EtatPolygone,
     logique: logique_ui::EtatLogique,
+    physique: physique_ui::EtatPhysique,
     propper: propper_ui::EtatPropper,
     barre_objets: barre_objets::EtatBarreObjets,
     /// Mode de sélection « Solides » : chaque solide seul, même dans une entité à brosses.
@@ -328,6 +333,7 @@ impl Editeur {
             rc: Raccourcis::charger(),
             gfx: None,
             geo: None,
+            cache_scene: None,
             version_geo: None,
             revision_filtres: 0,
             chemin_geo: None,
@@ -338,6 +344,7 @@ impl Editeur {
             vg_choisi: None,
             cordon_choisi: 0,
             cordon_renommer: None,
+            editer_cordon: false,
             modeles: crate::modeles::NavModeles::new(),
             apercu: None,
             modele_entite: None,
@@ -379,6 +386,7 @@ impl Editeur {
             pivot_origine: false,
             polygone: Default::default(),
             logique: Default::default(),
+            physique: Default::default(),
             propper: Default::default(),
             barre_objets: Default::default(),
             selection_solides: false,
@@ -598,25 +606,58 @@ impl Editeur {
                 }
             }
             let table = &self.classes_vues;
-            let classe = |c: &str| table.get(c).copied().unwrap_or(([220, 30, 220], [-8.0; 3], [8.0; 3]));
+            let fgd = &self.fgd;
+            let classe = |c: &str| {
+                table.get(c).copied().unwrap_or_else(|| {
+                    fgd.classe(c)
+                        .map(|k| {
+                            let (a, b) = k.taille();
+                            (k.couleur(), a, b)
+                        })
+                        .unwrap_or((couleur_classe(c), [-8.0; 3], [8.0; 3]))
+                })
+            };
             let modeles = &self.modeles_classes;
-            let modele_classe = |c: &str| modeles.get(c).cloned().flatten();
+            let modele_classe = |c: &str| modeles.get(c).cloned().unwrap_or_else(|| fgd.classe(c).and_then(|k| k.modele().map(|m| (m.to_string(), k.modele_tangage_inverse()))));
             let (icones, avec_icones) = (&self.icones_classes, self.afficher_icones);
-            let icone_classe = |c: &str| icones.get(c).cloned().flatten().filter(|_| avec_icones);
+            let icone_classe = |c: &str| {
+                if !avec_icones {
+                    None
+                } else {
+                    icones.get(c).cloned().unwrap_or_else(|| fgd.classe(c).and_then(|k| k.icone().map(String::from)))
+                }
+            };
             let (doc, filtres) = (self.session.doc(), &self.filtres);
             let cordon = doc.cordons().boites_actives();
             let visible = |d: &Designe, lo: glam::DVec3, hi: glam::DVec3| filtres.visible(doc, d, lo, hi, &cordon);
-            // les fichiers d'instance, relatifs au fichier de la map (wiki Valve, func_instance), lus une fois
+            // les fichiers d'instance, relatifs à l'instance parente puis au dossier de la map (wiki Valve, func_instance)
             let dossier = self.session.chemin().and_then(|c| c.parent()).map(Path::to_path_buf);
             let cache = &self.instances;
-            let instance = |f: &str| -> Option<Arc<hm_doc::Document>> {
-                let p = dossier.as_ref()?.join(f);
-                if let Some(x) = cache.borrow().get(&p) {
-                    return x.clone();
+            let instance = |parent: &str, f: &str| -> Option<(String, Arc<hm_doc::Document>)> {
+                let d0 = dossier.as_ref()?;
+                let mut essais = Vec::new();
+                if !parent.is_empty() {
+                    if let Some(p) = Path::new(parent).parent().filter(|p| !p.as_os_str().is_empty()) {
+                        essais.push(p.join(f));
+                    }
                 }
-                let d = std::fs::read(&p).ok().and_then(|b| hm_doc::Document::lire(&b).ok()).map(|(d, _)| Arc::new(d));
-                cache.borrow_mut().insert(p, d.clone());
-                d
+                essais.push(PathBuf::from(f));
+                for rel in essais {
+                    let p = d0.join(&rel);
+                    let cle_str = rel.to_string_lossy().replace('\\', "/");
+                    if let Some(x) = cache.borrow().get(&p) {
+                        if let Some(doc) = x {
+                            return Some((cle_str, doc.clone()));
+                        }
+                        continue;
+                    }
+                    let d = std::fs::read(&p).ok().and_then(|b| hm_doc::Document::lire(&b).ok()).map(|(d, _)| Arc::new(d));
+                    cache.borrow_mut().insert(p, d.clone());
+                    if let Some(doc) = d {
+                        return Some((cle_str, doc));
+                    }
+                }
+                None
             };
             let t0 = std::time::Instant::now();
             // les modèles en fil de fer dans les vues 2D (Maj+M) : leurs arêtes vives, lues une fois par modèle
@@ -633,12 +674,41 @@ impl Editeur {
                 cache_aretes.borrow_mut().insert(cle, a.clone());
                 a
             };
-            let mut geo = scene::construire(doc, &g.r, &mut g.bib, &self.vfs, &classe, &modele_classe, &icone_classe, &visible, &instance, &aretes_modele);
+            let peut_incrementer = self.version_geo == Some(v.wrapping_sub(1)) && self.revision_filtres == self.filtres.revision && !self.session.touches().is_empty();
+            let mut incrementale = false;
+            let mut geo = if peut_incrementer {
+                if let Some(cache) = self.cache_scene.as_mut() {
+                    if let Some(g_inc) = cache.mettre_a_jour(doc, self.session.touches(), &g.r, &mut g.bib, &self.vfs, &classe, &modele_classe, &icone_classe, &visible, &instance, &aretes_modele) {
+                        incrementale = true;
+                        g_inc
+                    } else {
+                        let (c, g_full) = scene::CacheScene::construire(doc, &g.r, &mut g.bib, &self.vfs, &classe, &modele_classe, &icone_classe, &visible, &instance, &aretes_modele);
+                        self.cache_scene = Some(c);
+                        g_full
+                    }
+                } else {
+                    let (c, g_full) = scene::CacheScene::construire(doc, &g.r, &mut g.bib, &self.vfs, &classe, &modele_classe, &icone_classe, &visible, &instance, &aretes_modele);
+                    self.cache_scene = Some(c);
+                    g_full
+                }
+            } else {
+                let (c, g_full) = scene::CacheScene::construire(doc, &g.r, &mut g.bib, &self.vfs, &classe, &modele_classe, &icone_classe, &visible, &instance, &aretes_modele);
+                self.cache_scene = Some(c);
+                g_full
+            };
             direct_ui::ajouter_calque(&self.direct, &mut geo, &g.r, &mut g.bib);
             let t1 = t0.elapsed().as_secs_f32() * 1000.0;
-            g.monde = Some(g.bib.monde(&g.r, &geo.sommets, &geo.lots, &geo.poses));
+            let monde = g.bib.mettre_a_jour_monde(&g.r, g.monde.take(), &geo.sommets, &geo.lots, &geo.poses);
+            let envoyes = monde.dernier_envoi_octets;
+            g.monde = Some(monde);
             if self.mesures.is_some() {
-                eprintln!("[mesure] géométrie : construite en {t1:.0} ms, envoyée en {:.0} ms ({} sommets)", t0.elapsed().as_secs_f32() * 1000.0 - t1, geo.sommets.len());
+                eprintln!(
+                    "[mesure] géométrie ({}) : construite en {t1:.1} ms, envoyée en {:.1} ms ({} sommets, {:.1} Ko GPU)",
+                    if incrementale { "incrémentale" } else { "complète" },
+                    t0.elapsed().as_secs_f32() * 1000.0 - t1,
+                    geo.sommets.len(),
+                    envoyes as f32 / 1024.0
+                );
             }
             self.revision_monde += 1;
             self.geo = Some(geo);
@@ -795,13 +865,23 @@ impl Editeur {
         }
         if p("Edit_Undo") {
             match self.session.annuler() {
-                Some(n) => self.statut = tr!("annulé : {n}", "undone: {n}"),
+                Some(n) => {
+                    self.statut = tr!("annulé : {n}", "undone: {n}");
+                    if self.verification.liste.is_some() && !self.direct.actif {
+                        self.verifier_map();
+                    }
+                }
                 None => self.statut = crate::langue::t("rien à annuler").into(),
             }
         }
         if p("Edit_Redo") {
             match self.session.retablir() {
-                Some(n) => self.statut = tr!("rétabli : {n}", "redone: {n}"),
+                Some(n) => {
+                    self.statut = tr!("rétabli : {n}", "redone: {n}");
+                    if self.verification.liste.is_some() && !self.direct.actif {
+                        self.verifier_map();
+                    }
+                }
                 None => self.statut = crate::langue::t("rien à rétablir").into(),
             }
         }
@@ -1495,7 +1575,10 @@ impl Editeur {
         }
         let ents: Vec<u64> = self.session.selection.iter().filter_map(|r| if let Ref::Entite(e) = r { Some(*e) } else { None }).collect();
         if ents.is_empty() && !self.session.selection.is_empty() {
-            ui.label(crate::langue::t("La sélection n'a pas d'entité : rien sélectionné montre les propriétés du monde."));
+            ui.label(egui::RichText::new(crate::langue::t("Solides du monde sélectionnés : VisGroup et Commentaires ci-dessous (Ctrl+T pour lier à une entité).")).small().weak());
+            ui.separator();
+            self.panneau_visgroups_selection(ui);
+            self.section_commentaires(ui);
             return;
         }
         if ents.len() == 1 {
@@ -1509,10 +1592,29 @@ impl Editeur {
                     self.panneau_entrees(ui, ents[0]);
                     return;
                 }
+                io_ui::VueProprietes::VisGroup => {
+                    self.panneau_visgroups_selection(ui);
+                    self.section_commentaires(ui);
+                    return;
+                }
                 io_ui::VueProprietes::Cles => {}
             }
             self.section_instance(ui, ents[0]);
             self.section_modele(ui, ents[0]);
+        } else if ents.len() > 1 {
+            ui.horizontal(|ui| {
+                for (v, nom) in [(io_ui::VueProprietes::Cles, crate::langue::t("Clés")), (io_ui::VueProprietes::VisGroup, crate::langue::t("VisGroup"))] {
+                    if ui.selectable_label(self.vue_proprietes == v, nom).clicked() {
+                        self.vue_proprietes = v;
+                    }
+                }
+            });
+            ui.separator();
+            if self.vue_proprietes == io_ui::VueProprietes::VisGroup {
+                self.panneau_visgroups_selection(ui);
+                self.section_commentaires(ui);
+                return;
+            }
         }
         let faces: Vec<u64> = self.faces.iter().map(|f| f.face).collect();
         let cmds = self.proprietes.ui(ui, self.session.doc(), &self.fgd, &ents, &faces);
@@ -1520,6 +1622,9 @@ impl Editeur {
             0 => {}
             1 => self.executer(cmds.into_iter().next().unwrap()),
             _ => self.executer(Commande::Lot { nom: crate::langue::t("propriétés").into(), commandes: cmds }),
+        }
+        if !ents.is_empty() {
+            self.section_commentaires(ui);
         }
     }
 
@@ -1794,6 +1899,32 @@ impl Editeur {
     }
 
 
+    /// Boîte de la sélection, en utilisant les vraies bornes des modèles `.mdl` et des instances lorsqu'elles sont
+    /// connues par la géométrie, avec repli sur `hm_doc::boite_de`.
+    fn boite_selection(&self) -> Option<(Vec3, Vec3)> {
+        if self.session.selection.is_empty() {
+            return None;
+        }
+        if let (Some(geo), Ok((sols, ents, _))) = (&self.geo, hm_doc::resoudre(self.session.doc(), &self.session.selection)) {
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            for f in &geo.formes {
+                let dedans = match f.designe.objet {
+                    Ref::Solide(id) => sols.contains(&id),
+                    Ref::Entite(id) => ents.contains(&id) || f.designe.solide.map_or(false, |s| sols.contains(&s)),
+                    Ref::Groupe(_) => false,
+                };
+                if dedans {
+                    lo = lo.min(f.min);
+                    hi = hi.max(f.max);
+                }
+            }
+            if lo.x <= hi.x {
+                return Some((lo, hi));
+            }
+        }
+        hm_doc::boite_de(self.session.doc(), &self.session.selection).map(|(a, b)| (a.as_vec3(), b.as_vec3()))
+    }
+
     /// Boîte que les poignées manipulent : le bloc en cours de tracé, sinon la sélection.
     fn boite_poignees(&self) -> Option<(Vec3, Vec3)> {
         if self.outil == Outil::Bloc {
@@ -1802,7 +1933,7 @@ impl Editeur {
         if self.outil != Outil::Selection {
             return None;
         }
-        hm_doc::boite_de(self.session.doc(), &self.session.selection).map(|(a, b)| (a.as_vec3(), b.as_vec3()))
+        self.boite_selection()
     }
 
     /// Les gestes du bouton gauche dans une vue 2D.
@@ -1821,6 +1952,65 @@ impl Editeur {
         let alt = ctx.input(|x| x.modifiers.alt);
         let aimant = self.aimant && !alt;
         let pas = self.grille;
+        // édition directe des boîtes du cordon choisi par poignées dans les vues 2D
+        if self.editer_cordon {
+            let cordons = self.session.doc().cordons();
+            if cordons.liste.is_empty() || ctx.input(|x| x.key_pressed(egui::Key::Escape)) {
+                self.editer_cordon = false;
+                if matches!(self.geste, Some(Geste::TailleCordon { .. } | Geste::DeplacerCordon { .. })) {
+                    self.geste = None;
+                }
+                return;
+            }
+            let ci = self.cordon_choisi.min(cordons.liste.len() - 1);
+            if rep.drag_started_by(egui::PointerButton::Primary) {
+                let Some(depart) = ctx.input(|x| x.pointer.press_origin()) else { return };
+                let w0 = v.ecran_vers_monde(depart);
+                let mut g = None;
+                for (bi, [lo, hi]) in cordons.liste[ci].boites.iter().enumerate() {
+                    let (lo, hi) = (glam::DVec3::from(*lo).as_vec3(), glam::DVec3::from(*hi).as_vec3());
+                    let r = gestes::rect_ecran(v, lo, hi);
+                    for (cote, pos) in gestes::poignees(r, ModePoignees::Taille) {
+                        if (gestes::ecarter(r, pos, cote) - depart).length() <= 8.0 {
+                            g = Some(Geste::TailleCordon { cordon: ci, boite_idx: bi, cote, boite0: (lo, hi), boite: (lo, hi) });
+                            break;
+                        }
+                    }
+                    if g.is_some() {
+                        break;
+                    }
+                    if r.expand(2.0).contains(depart) {
+                        g = Some(Geste::DeplacerCordon { cordon: ci, boite_idx: bi, debut: w0, boite0: (lo, hi), boite: (lo, hi) });
+                        break;
+                    }
+                }
+                self.geste = g;
+            }
+            if rep.dragged_by(egui::PointerButton::Primary) {
+                let Some(pos) = rep.interact_pointer_pos() else { return };
+                let w = v.ecran_vers_monde(pos);
+                match &mut self.geste {
+                    Some(Geste::TailleCordon { cote, boite0, boite, .. }) => *boite = gestes::tirer(*boite0, genre, *cote, w, pas, aimant),
+                    Some(Geste::DeplacerCordon { debut, boite0, boite, .. }) => *boite = gestes::deplacer_boite(*boite0, genre, *debut, w, pas, aimant),
+                    _ => {}
+                }
+            }
+            if rep.drag_stopped_by(egui::PointerButton::Primary) {
+                match self.geste.take() {
+                    Some(Geste::TailleCordon { cordon, boite_idx, boite0, boite, .. }) | Some(Geste::DeplacerCordon { cordon, boite_idx, boite0, boite, .. }) if boite != boite0 => {
+                        let mut c = self.session.doc().cordons();
+                        if let Some(k) = c.liste.get_mut(cordon) {
+                            if let Some(b) = k.boites.get_mut(boite_idx) {
+                                *b = [boite.0.as_dvec3().to_array(), boite.1.as_dvec3().to_array()];
+                                self.executer(Commande::Cordons { actif: c.actif, liste: c.liste });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         if rep.drag_started_by(egui::PointerButton::Primary) {
             let Some(depart) = ctx.input(|x| x.pointer.press_origin()) else { return };
             let w0 = v.ecran_vers_monde(depart);
@@ -1956,7 +2146,7 @@ impl Editeur {
                         self.executer(Commande::Tourner { objets: sel, centre: centre.as_dvec3().to_array(), axe, degres: angle as f64, verrou_texture: self.verrou_texture });
                     }
                 }
-                Geste::Fleche { .. } => {}
+                Geste::Fleche { .. } | Geste::TailleCordon { .. } | Geste::DeplacerCordon { .. } | Geste::CoinOverlay { .. } => {}
             }
         }
     }
@@ -1979,9 +2169,9 @@ impl Editeur {
         if self.outil != Outil::Selection || self.session.selection.is_empty() {
             return None;
         }
-        let (lo, hi) = hm_doc::boite_de(self.session.doc(), &self.session.selection)?;
+        let (lo, hi) = self.boite_selection()?;
         let v = &self.vues[i];
-        let c = ((lo + hi) * 0.5).as_vec3();
+        let c = (lo + hi) * 0.5;
         let (w, h) = (v.rect.width(), v.rect.height());
         let cam = v.camera();
         let proj = |p: Vec3| cam.project(p, w as u32, h as u32).map(|(x, y)| Pos2::new(v.rect.left() + x, v.rect.top() + y));
@@ -1994,7 +2184,75 @@ impl Editeur {
         Some((o, [proj(c + ax[0] * l)?, proj(c + ax[1] * l)?, proj(c + ax[2] * l)?]))
     }
 
+    /// Si un seul `info_overlay` est sélectionné, ses quatre coins projetés dans la vue 3D `i` : `(entité, [(ecran, uv)])`.
+    fn poignees_overlay_3d(&self, i: usize) -> Option<(u64, [(Option<Pos2>, glam::DVec3); 4])> {
+        if !matches!(self.outil, Outil::Selection | Outil::Overlay) {
+            return None;
+        }
+        let [Ref::Entite(id)] = self.session.selection.as_slice() else { return None };
+        let e = self.session.doc().entite(*id)?;
+        if !e.classe().eq_ignore_ascii_case("info_overlay") {
+            return None;
+        }
+        let (o, u, vv, n) = hm_doc::decals::base_overlay(e)?;
+        let v = &self.vues[i];
+        let (w, h) = (v.rect.width(), v.rect.height());
+        let cam = v.camera();
+        let mut out = [(None, glam::DVec3::ZERO); 4];
+        for k in 0..4 {
+            let uv = match &self.geste {
+                Some(Geste::CoinOverlay { entite, coin, uv, .. }) if *entite == *id && *coin == k => *uv,
+                _ => e.get(&format!("uv{k}")).and_then(hm_doc::modele::lire_vec3)?,
+            };
+            let p = (o + u * uv.x + vv * uv.y + n * 0.4).as_vec3();
+            let pos = cam.project(p, w as u32, h as u32).map(|(x, y)| Pos2::new(v.rect.left() + x, v.rect.top() + y));
+            out[k] = (pos, uv);
+        }
+        Some((*id, out))
+    }
+
     fn gestes_3d(&mut self, i: usize, rep: &egui::Response, ctx: &egui::Context) -> bool {
+        // poignées des quatre coins d'un info_overlay sélectionné
+        if let Some((ent, coins)) = self.poignees_overlay_3d(i) {
+            if rep.drag_started_by(egui::PointerButton::Primary) {
+                if let Some(p) = ctx.input(|x| x.pointer.press_origin()) {
+                    for (k, (pos, uv)) in coins.iter().enumerate() {
+                        if pos.map_or(false, |q| (q - p).length() <= 8.0) {
+                            self.geste = Some(Geste::CoinOverlay { entite: ent, coin: k, uv0: *uv, uv: *uv });
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(Geste::CoinOverlay { entite, coin, uv0, uv }) = self.geste.clone() {
+            if rep.dragged_by(egui::PointerButton::Primary) {
+                if let (Some(p), Some(e)) = (rep.interact_pointer_pos(), self.session.doc().entite(entite)) {
+                    if let Some((o, u, vv, n)) = hm_doc::decals::base_overlay(e) {
+                        let (ro, rd) = self.rayon_vue(i, p);
+                        let dn = rd.dot(n);
+                        if dn.abs() > 1e-6 {
+                            let t = (o - ro).dot(n) / dn;
+                            if t > 0.0 {
+                                let d = ro + rd * t - o;
+                                let alt = ctx.input(|x| x.modifiers.alt);
+                                let aimant = self.aimant && !alt;
+                                let cu = gestes::aimanter(d.dot(u) as f32, self.grille, aimant) as f64;
+                                let cv = gestes::aimanter(d.dot(vv) as f32, self.grille, aimant) as f64;
+                                self.geste = Some(Geste::CoinOverlay { entite, coin, uv0, uv: glam::DVec3::new(cu, cv, 0.0) });
+                            }
+                        }
+                    }
+                }
+            }
+            if rep.drag_stopped_by(egui::PointerButton::Primary) {
+                self.geste = None;
+                if (uv - uv0).length() > 1e-4 {
+                    self.executer(Commande::Cles { entite, cles: vec![(format!("uv{coin}"), Some(hm_doc::modele::texte_vec3(uv)))] });
+                }
+            }
+            return true;
+        }
         let Some((o, bouts)) = self.fleches_3d(i, ctx) else { return false };
         if rep.drag_started_by(egui::PointerButton::Primary) {
             let Some(p) = ctx.input(|x| x.pointer.press_origin()) else { return false };
@@ -2005,6 +2263,7 @@ impl Editeur {
                 }
             }
         }
+        let centre_sel = self.boite_selection().map_or(Vec3::ZERO, |(lo, hi)| (lo + hi) * 0.5);
         if let Some(Geste::Fleche { axe, depart, delta, .. }) = &mut self.geste {
             if rep.dragged_by(egui::PointerButton::Primary) {
                 if let Some(p) = rep.interact_pointer_pos() {
@@ -2012,9 +2271,7 @@ impl Editeur {
                     let dir = bout - o;
                     let l2 = dir.length_sq().max(1.0);
                     // unités du monde par point d'écran le long de la flèche
-                    let (lo, hi) = hm_doc::boite_de(self.session.doc(), &self.session.selection).unwrap_or_default();
-                    let c = ((lo + hi) * 0.5).as_vec3();
-                    let l = (c - self.vues[i].cam.pos).length().max(1.0) * 0.12;
+                    let l = (centre_sel - self.vues[i].cam.pos).length().max(1.0) * 0.12;
                     let t = (p - *depart).dot(dir) / l2 * l;
                     let alt = ctx.input(|x| x.modifiers.alt);
                     *delta = gestes::aimanter(t, self.grille, self.aimant && !alt);
@@ -2056,12 +2313,52 @@ impl Editeur {
                         p.circle_filled(*b, 4.0, c);
                     }
                 }
+                // poignées 3D des quatre coins d'un info_overlay sélectionné
+                if let Some((_, coins)) = self.poignees_overlay_3d(i) {
+                    let cyan = Color32::from_rgb(80, 225, 255);
+                    for k in 0..4 {
+                        if let (Some(a), Some(b)) = (coins[k].0, coins[(k + 1) % 4].0) {
+                            p.line_segment([a, b], Stroke::new(1.5, cyan));
+                        }
+                    }
+                    for (k, (pos, _)) in coins.iter().enumerate() {
+                        if let Some(q) = pos {
+                            let actif = matches!(self.geste, Some(Geste::CoinOverlay { coin, .. }) if coin == k);
+                            let r = Rect::from_center_size(*q, egui::vec2(if actif { 10.0 } else { 8.0 }, if actif { 10.0 } else { 8.0 }));
+                            p.rect_filled(r, 0.0, if actif { jaune } else { Color32::WHITE });
+                            p.rect_stroke(r, 0.0, Stroke::new(1.5, cyan), StrokeKind::Outside);
+                        }
+                    }
+                }
                 continue;
             }
             self.dessiner_fond(i, &p);
             self.dessiner_polygone(i, &p);
             self.dessiner_noms(i, &p);
             self.dessiner_poignees_sommets(i, &p);
+            // poignées des boîtes du cordon choisi en mode édition du cordon
+            if self.editer_cordon {
+                let cordons = self.session.doc().cordons();
+                if let Some(k) = cordons.liste.get(self.cordon_choisi.min(cordons.liste.len().saturating_sub(1))) {
+                    let rouge = Color32::from_rgb(255, 110, 40);
+                    let (a, b, _) = v.genre.axes();
+                    for (bi, [lo, hi]) in k.boites.iter().enumerate() {
+                        let (lo, hi) = match &self.geste {
+                            Some(Geste::TailleCordon { boite_idx, boite, .. }) | Some(Geste::DeplacerCordon { boite_idx, boite, .. }) if *boite_idx == bi => *boite,
+                            _ => (glam::DVec3::from(*lo).as_vec3(), glam::DVec3::from(*hi).as_vec3()),
+                        };
+                        let r = gestes::rect_ecran(v, lo, hi);
+                        p.rect_stroke(r, 0.0, Stroke::new(1.5, rouge), StrokeKind::Middle);
+                        for (cote, pos) in gestes::poignees(r, ModePoignees::Taille) {
+                            let q = gestes::ecarter(r, pos, cote);
+                            p.rect_filled(Rect::from_center_size(q, egui::vec2(7.0, 7.0)), 0.0, Color32::WHITE);
+                            p.rect_stroke(Rect::from_center_size(q, egui::vec2(7.0, 7.0)), 0.0, Stroke::new(1.5, rouge), StrokeKind::Outside);
+                        }
+                        let txt = format!("{} × {}", carte_ui::longueur((hi[a] - lo[a]) as f64, self.carte.unites), carte_ui::longueur((hi[b] - lo[b]) as f64, self.carte.unites));
+                        p.text(r.center_top() - egui::vec2(0.0, 10.0), egui::Align2::CENTER_BOTTOM, txt, egui::FontId::monospace(11.0), rouge);
+                    }
+                }
+            }
             // poignées de la sélection ou du bloc en cours
             let boite = match &self.geste {
                 Some(Geste::Taille { boite, .. }) => Some(*boite),
@@ -2355,6 +2652,7 @@ impl Editeur {
         let lignes_aides = if self.afficher_aides { self.lignes_aides() } else { Vec::new() };
         apercu_b.extend(self.lignes_liens());
         apercu_b.extend(self.apercu_sculpture());
+        apercu_b.extend(self.apercu_physique());
         apercu_b.extend(self.apercu_semis());
         apercu_b.extend(self.lignes_validation());
         apercu_b.extend(self.lignes_remarques());
@@ -2390,7 +2688,7 @@ impl Editeur {
         if let Some(f) = self.geste.as_ref().and_then(|g| g.affine(&self.vues)) {
             if self.outil == Outil::Selection {
                 for forme in geo.formes.iter().filter(|x| choisi(&x.designe)) {
-                    for ar in &forme.aretes {
+                    for ar in forme.aretes.iter() {
                         for p in ar {
                             lignes_apercu.push(Sommet { pos: f.point(p.as_dvec3()).as_vec3().to_array(), couleur: JAUNE });
                         }
@@ -2415,11 +2713,26 @@ impl Editeur {
             }
         }
         lignes_apercu.extend(apercu_b);
-        // cordon actif : ses boîtes en trait rouge orangé (rouge épais dans Hammer)
-        for (a, b) in self.session.doc().cordons().boites_actives() {
-            for ar in scene::aretes_boite(a.as_vec3(), b.as_vec3()) {
-                lignes_apercu.push(Sommet { pos: ar[0].to_array(), couleur: [255, 90, 40, 255] });
-                lignes_apercu.push(Sommet { pos: ar[1].to_array(), couleur: [255, 90, 40, 255] });
+        // cordon actif (ou cordon en cours d'édition) : ses boîtes en trait rouge orangé (rouge épais dans Hammer)
+        let cordons = self.session.doc().cordons();
+        let apercu_cordon = match &self.geste {
+            Some(Geste::TailleCordon { cordon, boite_idx, boite, .. }) | Some(Geste::DeplacerCordon { cordon, boite_idx, boite, .. }) => Some((*cordon, *boite_idx, *boite)),
+            _ => None,
+        };
+        for (ci, k) in cordons.liste.iter().enumerate() {
+            let montrer = (cordons.actif && k.actif) || (self.editer_cordon && ci == self.cordon_choisi.min(cordons.liste.len().saturating_sub(1)));
+            if !montrer {
+                continue;
+            }
+            for (bi, [a, b]) in k.boites.iter().enumerate() {
+                let (lo, hi) = match apercu_cordon {
+                    Some((c0, b0, boite)) if c0 == ci && b0 == bi => boite,
+                    _ => (glam::DVec3::from(*a).as_vec3(), glam::DVec3::from(*b).as_vec3()),
+                };
+                for ar in scene::aretes_boite(lo, hi) {
+                    lignes_apercu.push(Sommet { pos: ar[0].to_array(), couleur: [255, 90, 40, 255] });
+                    lignes_apercu.push(Sommet { pos: ar[1].to_array(), couleur: [255, 90, 40, 255] });
+                }
             }
         }
         if let Some(p) = self.portails.as_ref().filter(|_| self.portails_visibles) {
@@ -2895,6 +3208,7 @@ impl Editeur {
         self.fenetres_navigateurs(&ctx);
         self.fenetre_fonds(&ctx);
         self.fenetre_logique(&ctx);
+        self.fenetre_physique(&ctx);
         self.fenetre_propper(&ctx);
         self.fenetres_textures(&ctx);
         self.fenetre_options(&ctx);

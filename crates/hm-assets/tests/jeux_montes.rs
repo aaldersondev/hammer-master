@@ -42,3 +42,39 @@ fn contenu_de_hl2_lisible_sur_ce_pc() {
         assert!(vfs.locate(f).is_some(), "{f} : introuvable");
     }
 }
+
+#[test]
+fn mount_cfg_manuel_et_commentaires() {
+    let d = std::env::temp_dir().join(format!("hm_mount_cfg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let gmod = d.join("GarrysMod");
+    let custom = d.join("ContenuPerso");
+    let ignore = d.join("Ignore");
+    std::fs::create_dir_all(gmod.join("garrysmod/cfg")).unwrap();
+    std::fs::create_dir_all(custom.join("materials/essai")).unwrap();
+    std::fs::create_dir_all(&ignore).unwrap();
+    std::fs::write(custom.join("pack_dir.vpk"), b"").unwrap();
+    std::fs::write(custom.join("materials/essai/brique.vmt"), "\"LightmappedGeneric\" {}").unwrap();
+    std::fs::write(
+        gmod.join("garrysmod/gameinfo.txt"),
+        "\"GameInfo\" { FileSystem { SearchPaths { Game |gameinfo_path|. } } }\n",
+    )
+    .unwrap();
+    let c_str = custom.to_string_lossy().replace('\\', "\\\\");
+    let i_str = ignore.to_string_lossy().replace('\\', "\\\\");
+    std::fs::write(
+        gmod.join("garrysmod/cfg/mount.cfg"),
+        format!(
+            "// commentaire\n\"mountcfg\"\n{{\n\t// \"tf\" \"{i_str}\"\n\t\"perso\" \"{c_str}\" // actif\n\t\"absent\" \"Z:\\\\dossier_inexistant_hm\"\n}}\n"
+        ),
+    )
+    .unwrap();
+
+    let l = hm_assets::jeu::jeux_montes(&gmod, &[]);
+    assert_eq!(l, vec![custom.join("pack_dir.vpk"), custom.clone()]);
+
+    let mut vfs = hm_assets::Vfs::new();
+    vfs.add_gameinfo(gmod.join("garrysmod/gameinfo.txt")).unwrap();
+    assert!(vfs.locate("materials/essai/brique.vmt").is_some(), "fichier monté par cfg/mount.cfg lisible dans le VFS");
+    let _ = std::fs::remove_dir_all(&d);
+}

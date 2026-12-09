@@ -37,7 +37,7 @@ impl Default for ReglagesSculpture {
 impl Editeur {
     /// La section Displacement de l'outil texture (sur les faces choisies).
     pub(super) fn section_disp(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.strong(crate::langue::t("Displacement"));
             egui::ComboBox::from_id_salt("puissance_disp").width(40.0).selected_text(self.sculpture.puissance.to_string()).show_ui(ui, |ui| {
                 for p in 2..=4 {
@@ -54,7 +54,10 @@ impl Editeur {
                 self.executer(Commande::DetruireDisp { faces: avec.clone() });
             }
             if ui.add_enabled(avec.len() >= 2, egui::Button::new(crate::langue::t("Coudre"))).on_hover_text(crate::langue::t("les bords communs prennent leur position moyenne")).clicked() {
-                self.executer(Commande::CoudreDisp { faces: avec });
+                self.executer(Commande::CoudreDisp { faces: avec.clone() });
+            }
+            if ui.add_enabled(avec.len() >= 2, egui::Button::new(crate::langue::t("Subdiviser"))).on_hover_text(crate::langue::t("lisse les displacements voisins en une surface arrondie")).clicked() {
+                self.executer(Commande::SubdiviserDisp { faces: avec });
             }
         });
     }

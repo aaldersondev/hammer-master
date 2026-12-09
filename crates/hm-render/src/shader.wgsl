@@ -21,7 +21,10 @@ struct Mat {
     alpha_ref: f32,
     reflet: f32,   // force du reflet d'un vitrage, 0 = aucun
     pad1: f32,
-    envmap: vec4<f32>,  // reflet de la cubemap : teinte ; w = 0 aucun, 1 ajouté, 2 eau (Fresnel)
+    envmap: vec4<f32>,      // reflet de la cubemap : teinte ; w = 0 aucun, 1 ajouté, 2 eau (Fresnel)
+    env_params: vec4<f32>,  // x = $envmapcontrast, y = $envmapsaturation
+    xform2_u: vec4<f32>,    // $basetexturetransform2 ligne U (m00, m01, m02, 0)
+    xform2_v: vec4<f32>,    // $basetexturetransform2 ligne V (m10, m11, m12, 0)
 };
 @group(1) @binding(0) var<uniform> m: Mat;
 @group(1) @binding(1) var tex: texture_2d<f32>;
@@ -89,6 +92,26 @@ fn ombre_dir(t: texture_depth_2d_array, couche: i32, m: mat4x4<f32>, p: vec3<f32
     return textureSampleCompareLevel(t, s_cmp, c.xy, couche, c.z);
 }
 
+// Ombre du soleil avec adoucissement PCF 3×3 lorsque `SunSpreadAngle` (el.soleil_col.w) > 0.
+fn ombre_soleil(m: mat4x4<f32>, p: vec3<f32>, n: vec3<f32>, texel: f32, spread: f32) -> f32 {
+    let c = projeter(m, p + n * texel * 1.5);
+    if (any(c.xy < vec2<f32>(0.0)) || any(c.xy > vec2<f32>(1.0))) {
+        return 1.0;
+    }
+    if (spread <= 0.1) {
+        return textureSampleCompareLevel(t_soleil, s_cmp, c.xy, 0, c.z);
+    }
+    let pas = clamp(spread * 0.4, 0.5, 4.0) / 2048.0;
+    var s = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let uv = clamp(c.xy + vec2<f32>(f32(dx), f32(dy)) * pas, vec2<f32>(0.0), vec2<f32>(1.0));
+            s = s + textureSampleCompareLevel(t_soleil, s_cmp, uv, 0, c.z);
+        }
+    }
+    return s / 9.0;
+}
+
 // L'éclairement direct d'un point (formule de hm_doc::lumiere, vérifiée contre vrad).
 fn eclairement_carte(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     var e = el.ajout.rgb;
@@ -135,7 +158,7 @@ fn eclairement_carte(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         if (ndl > 0.0) {
             var o = 1.0;
             if (el.soleil_dir.w >= 0.0) {
-                o = ombre_dir(t_soleil, 0, el.mats[M_SOLEIL], p, n, el.texels.x);
+                o = ombre_soleil(el.mats[M_SOLEIL], p, n, el.texels.x, el.soleil_col.w);
             }
             e = e + el.soleil_col.rgb * ndl * o;
         }
@@ -168,6 +191,7 @@ const F_BLEND: u32 = 32u;
 const F_ENV_ALPHA_BASE: u32 = 64u;
 const F_ENV_ALPHA_2: u32 = 128u;
 const F_ENV_COULEUR_2: u32 = 256u;
+const F_EAU_NORMALE: u32 = 512u;
 
 struct V2F {
     @builtin(position) clip: vec4<f32>,
@@ -236,8 +260,16 @@ fn fs(v: V2F, @builtin(front_facing) front: bool) -> Out {
     // pente de la position par pixel, avant tout discard (grille 3D)
     let fw = fwidth(v.world);
     var t = textureSample(tex, samp, v.uv);
-    // WorldVertexTransition : alpha 0 → $basetexture, 255 → $basetexture2
-    let t2 = textureSample(tex2, samp, v.uv);
+    // WorldVertexTransition : alpha 0 → $basetexture, 255 → $basetexture2 (transformé par $basetexturetransform2)
+    let uv2 = select(
+        v.uv,
+        vec2<f32>(
+            m.xform2_u.x * v.uv.x + m.xform2_u.y * v.uv.y + m.xform2_u.z,
+            m.xform2_v.x * v.uv.x + m.xform2_v.y * v.uv.y + m.xform2_v.z,
+        ),
+        (m.flags & F_BLEND) != 0u,
+    );
+    let t2 = textureSample(tex2, samp, uv2);
     if ((m.flags & F_BLEND) != 0u) {
         t = mix(t, t2, clamp(v.blend, 0.0, 1.0));
     }
@@ -293,11 +325,32 @@ fn fs(v: V2F, @builtin(front_facing) front: bool) -> Out {
         }
     }
     if (m.envmap.w > 0.5 && mode != 2u) {
+        // normale de reflet : ondulée par `$normalmap` sur l'eau
+        var n_env = n;
+        if (m.envmap.w > 1.5 && (m.flags & F_EAU_NORMALE) != 0u) {
+            let xy = (t2.rg * 2.0 - vec2<f32>(1.0)) * 0.85;
+            let tz = sqrt(max(1.0 - dot(xy, xy), 0.05));
+            var t_ax = cross(vec3<f32>(0.0, 1.0, 0.0), n);
+            if (length(t_ax) < 1e-4) {
+                t_ax = vec3<f32>(1.0, 0.0, 0.0);
+            }
+            t_ax = normalize(t_ax);
+            let b_ax = cross(n, t_ax);
+            n_env = normalize(t_ax * xy.x + b_ax * xy.y + n * tz);
+        }
         // reflet de la cubemap (`$envmap`), échantillonnée avec le vecteur du monde comme dans le moteur
-        var e = textureSample(cube, samp, reflect(-to_eye, n)).rgb * m.envmap.rgb;
+        var e = textureSample(cube, samp, reflect(-to_eye, n_env)).rgb;
+        if (m.env_params.x > 0.001) {
+            e = mix(e, e * e, clamp(m.env_params.x, 0.0, 1.0));
+        }
+        if (m.env_params.y < 0.999) {
+            let luma = dot(e, vec3<f32>(0.299, 0.587, 0.114));
+            e = mix(vec3<f32>(luma), e, clamp(m.env_params.y, 0.0, 1.0));
+        }
+        e = e * m.envmap.rgb;
         if (m.envmap.w > 1.5) {
             // eau : le reflet l'emporte en vue rasante (Fresnel de Schlick, eau ≈ 0,02 de face)
-            let f = 0.02 + 0.98 * pow(1.0 - clamp(abs(dot(n, to_eye)), 0.0, 1.0), 5.0);
+            let f = 0.02 + 0.98 * pow(1.0 - clamp(abs(dot(n_env, to_eye)), 0.0, 1.0), 5.0);
             lit = mix(lit, e, f);
         } else {
             var masque = 1.0;

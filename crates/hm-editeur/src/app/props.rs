@@ -72,6 +72,7 @@ impl Editeur {
     }
 
     /// Comme `poser_au_sol_selection`, vers le haut si `plafond` (« Move to Ceiling » de Hammer++).
+    /// Prend aussi en compte les autres props visibles (empiler un prop sur une table ou une caisse).
     pub(super) fn poser_selection(&mut self, aligner: bool, plafond: bool) {
         let Ok((_, ents, _)) = hm_doc::resoudre(self.session.doc(), &self.session.selection) else { return };
         let ents: Vec<u64> = ents.into_iter().filter(|e| self.session.doc().entite(*e).map_or(false, |x| x.ponctuelle())).collect();
@@ -79,8 +80,37 @@ impl Editeur {
             self.statut = crate::langue::t("aucune entité ponctuelle sélectionnée").into();
             return;
         }
-        let bas: Vec<f64> = ents.iter().map(|e| if plafond { self.bornes_z(*e).1 } else { self.bas_de(*e) }).collect();
-        self.executer(Commande::PoserAuSol { entites: ents, bas, aligner, plafond });
+        let dir = if plafond { DVec3::Z } else { -DVec3::Z };
+        let visibles: std::collections::HashSet<u64> = self.geo.as_ref().map(|g| g.formes.iter().filter_map(|f| f.designe.solide).collect()).unwrap_or_default();
+        let mut commandes: Vec<Commande> = Vec::new();
+        let mut a_prop = false;
+        for &id in &ents {
+            let Some((o, ang)) = self.session.doc().entite(id).and_then(|e| Some((e.origine()?, e.angles()))) else { continue };
+            let bas = if plafond { self.bornes_z(id).1 } else { self.bas_de(id) };
+            let brosse = hm_doc::geo::rayon(self.session.doc(), o, dir, &|s| !visibles.contains(&s));
+            let prop = self.rayon_props(o, dir, &ents);
+            if let Some((tp, pt, norm)) = prop {
+                if brosse.as_ref().map_or(true, |b| tp < b.t) {
+                    a_prop = true;
+                    let (n_eff, d_eff) = if plafond { (-norm, -bas) } else { (norm, bas) };
+                    let (nouv_o, nouv_a) = hm_doc::geo::pose_sur(pt, n_eff, d_eff, aligner, ang);
+                    let mut cles = vec![("origin".into(), Some(hm_doc::modele::texte_vec3(nouv_o)))];
+                    if aligner {
+                        cles.push(("angles".into(), Some(hm_doc::modele::texte_vec3(nouv_a))));
+                    }
+                    commandes.push(Commande::Cles { entite: id, cles });
+                    continue;
+                }
+            }
+            commandes.push(Commande::PoserAuSol { entites: vec![id], bas: vec![bas], aligner, plafond });
+        }
+        if !a_prop {
+            let bas: Vec<f64> = ents.iter().map(|e| if plafond { self.bornes_z(*e).1 } else { self.bas_de(*e) }).collect();
+            self.executer(Commande::PoserAuSol { entites: ents, bas, aligner, plafond });
+        } else if !commandes.is_empty() {
+            let nom = tr!("poser {} ({})", "place {} ({})", if plafond { crate::langue::t("au plafond") } else { crate::langue::t("au sol") }, commandes.len());
+            self.executer(Commande::Lot { nom, commandes });
+        }
     }
 
     /// Les clés d'une entité posée par l'outil : celles du FGD, le modèle choisi, son skin et ses bodygroups.
@@ -108,7 +138,52 @@ impl Editeur {
 
     /// Clic de l'outil entité dans la vue 3D : l'entité est posée sur la surface visée (son bas sur la surface ; son
     /// haut suit la surface si « aligner » est coché). Rien de visé : devant la caméra.
-    /// La surface visible sous le point d'écran `p` de la vue 3D `i` (rayon depuis la caméra).
+    /// Premier impact d'un rayon sur les props visibles (hors `exclure`) : `(distance, point, normale)`.
+    /// Utilise la boîte orientée locale du `.mdl` lorsqu'elle est en cache, sinon la boîte monde de sa forme.
+    pub(super) fn rayon_props(&self, depart: DVec3, dir: DVec3, exclure: &[u64]) -> Option<(f64, DVec3, DVec3)> {
+        let geo = self.geo.as_ref()?;
+        let dir = dir.normalize_or_zero();
+        if dir == DVec3::ZERO {
+            return None;
+        }
+        let mut meilleur: Option<(f64, DVec3, DVec3)> = None;
+        for pose in &geo.poses {
+            let ent = geo.objets.get(pose.objet as usize).and_then(|d| *d).and_then(|d| match d.objet {
+                hm_doc::Ref::Entite(id) => Some(id),
+                _ => None,
+            });
+            if ent.map_or(false, |id| exclure.contains(&id)) {
+                continue;
+            }
+            let touche = if let Some(Some(info)) = self.infos_modeles.get(&pose.modele) {
+                // rayon dans le repère local du modèle (boîte orientée exacte)
+                let t_m = pose.transform.as_dmat4();
+                let inv = t_m.inverse();
+                let o_loc = inv.transform_point3(depart);
+                let d_loc = inv.transform_vector3(dir);
+                rayon_aabb(o_loc, d_loc, glam::Vec3::from(info.bornes.0).as_dvec3(), glam::Vec3::from(info.bornes.1).as_dvec3()).map(|(t, _, n_loc)| {
+                    let pt = depart + dir * t;
+                    let n_m = t_m.transform_vector3(n_loc).normalize_or_zero();
+                    (t, pt, n_m)
+                })
+            } else if let Some(id) = ent {
+                geo.formes
+                    .iter()
+                    .find(|f| f.designe.objet == hm_doc::Ref::Entite(id))
+                    .and_then(|f| rayon_aabb(depart, dir, f.min.as_dvec3(), f.max.as_dvec3()))
+            } else {
+                None
+            };
+            if let Some((t, pt, n)) = touche {
+                if t > 1e-4 && meilleur.map_or(true, |m| t < m.0) {
+                    meilleur = Some((t, pt, n));
+                }
+            }
+        }
+        meilleur
+    }
+
+    /// La surface visible sous le point d'écran `p` de la vue 3D `i` (rayon depuis la caméra) : brosses et props.
     pub(super) fn impact_3d(&self, i: usize, p: egui::Pos2) -> Option<hm_doc::geo::Impact> {
         let v = &self.vues[i];
         let r = v.rect;
@@ -116,11 +191,18 @@ impl Editeur {
         let (f, droite) = (v.cam.avant(), v.cam.droite());
         let haut = droite.cross(f);
         let t = (hm_render::fov_y_from_game(v.cam.fov).to_radians() * 0.5).tan();
-        let dir = (f + droite * x * t * (r.width() / r.height()) + haut * y * t).normalize();
+        let dir = (f + droite * x * t * (r.width() / r.height()) + haut * y * t).normalize().as_dvec3();
         let depart = v.cam.pos.as_dvec3();
         // seulement ce qui est montré
         let visibles: std::collections::HashSet<u64> = self.geo.as_ref().map(|g| g.formes.iter().filter_map(|f| f.designe.solide).collect()).unwrap_or_default();
-        hm_doc::geo::rayon(self.session.doc(), depart, dir.as_dvec3(), &|s| !visibles.contains(&s))
+        let brosse = hm_doc::geo::rayon(self.session.doc(), depart, dir, &|s| !visibles.contains(&s));
+        let prop = self.rayon_props(depart, dir, &[]);
+        match (brosse, prop) {
+            (Some(b), Some((tp, pt, n))) if tp < b.t => Some(hm_doc::geo::Impact { solide: 0, t: tp, point: pt, normale: n }),
+            (Some(b), _) => Some(b),
+            (None, Some((tp, pt, n))) => Some(hm_doc::geo::Impact { solide: 0, t: tp, point: pt, normale: n }),
+            (None, None) => None,
+        }
     }
 
     pub(super) fn poser_entite_3d(&mut self, i: usize, p: egui::Pos2, ctx: &egui::Context) {
@@ -322,5 +404,56 @@ impl Editeur {
         let view = View { camera, width: LARGEUR_APERCU, height: HAUTEUR_APERCU, show_tools: true, clip: None, light };
         g.r.dessiner_vivant(&g.bib, monde, &view, &a.cibles, &a.constantes.0, &a.constantes.1, hm_render::vivant::OptionsVue::default(), &mut enc);
         g.r.gpu.queue.submit([enc.finish()]);
+    }
+}
+
+/// Intersection d'un rayon `o + t·d` avec une boîte `[lo, hi]` : `(t, point, normale sortante)`.
+pub(super) fn rayon_aabb(o: DVec3, d: DVec3, lo: DVec3, hi: DVec3) -> Option<(f64, DVec3, DVec3)> {
+    let mut tmin = 0.0f64;
+    let mut tmax = f64::MAX;
+    let mut n = DVec3::ZERO;
+    for axe in 0..3 {
+        if d[axe].abs() < 1e-12 {
+            if o[axe] < lo[axe] || o[axe] > hi[axe] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d[axe];
+            let mut t1 = (lo[axe] - o[axe]) * inv;
+            let mut t2 = (hi[axe] - o[axe]) * inv;
+            let mut na = DVec3::ZERO;
+            na[axe] = -1.0;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+                na[axe] = 1.0;
+            }
+            if t1 > tmin {
+                tmin = t1;
+                n = na;
+            }
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    if tmin <= 0.0 {
+        return None;
+    }
+    Some((tmin, o + d * tmin, n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rayon_touche_boite_prop() {
+        let (t, p, n) = rayon_aabb(DVec3::new(0.0, 0.0, 100.0), -DVec3::Z, DVec3::new(-16.0, -16.0, 0.0), DVec3::new(16.0, 16.0, 32.0)).unwrap();
+        assert!((t - 68.0).abs() < 1e-6);
+        assert!((p - DVec3::new(0.0, 0.0, 32.0)).length() < 1e-6);
+        assert_eq!(n, DVec3::Z);
+        // hors de la boîte
+        assert!(rayon_aabb(DVec3::new(50.0, 0.0, 100.0), -DVec3::Z, DVec3::new(-16.0, -16.0, 0.0), DVec3::new(16.0, 16.0, 32.0)).is_none());
     }
 }
