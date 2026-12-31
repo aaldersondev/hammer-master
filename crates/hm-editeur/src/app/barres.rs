@@ -1126,10 +1126,11 @@ impl Editeur {
         let mut o = self.options.clone();
         fenetre(ctx, crate::langue::t("Options")).resizable(false).open(&mut ouvert).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Langue / Language");
-                egui::ComboBox::from_id_salt("langue").selected_text(if o.anglais { "English" } else { "Français" }).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut o.anglais, false, "Français");
-                    ui.selectable_value(&mut o.anglais, true, "English");
+                ui.label("Langue / Language / 语言");
+                egui::ComboBox::from_id_salt("langue").selected_text(o.langue.label()).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut o.langue, crate::langue::Langue::Fr, "Français");
+                    ui.selectable_value(&mut o.langue, crate::langue::Langue::En, "English");
+                    ui.selectable_value(&mut o.langue, crate::langue::Langue::ZhCn, "简体中文");
                 });
             });
             ui.separator();
@@ -1205,7 +1206,7 @@ impl Editeur {
             self.version_geo = None;
         }
         if o != self.options {
-            crate::langue::choisir(o.anglais);
+            crate::langue::choisir_langue(o.langue);
             self.recup.intervalle = std::time::Duration::from_secs(60 * o.sauvegarde_min as u64);
             self.navigateur.exclus = o.exclus.clone();
             self.options = o;
