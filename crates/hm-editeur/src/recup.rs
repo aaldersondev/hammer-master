@@ -110,8 +110,10 @@ pub fn oublier(f: &Fiche) {
 
 #[cfg(windows)]
 fn processus_vivant(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
     std::process::Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
         .unwrap_or(false)

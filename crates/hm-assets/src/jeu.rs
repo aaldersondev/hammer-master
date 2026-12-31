@@ -179,7 +179,12 @@ fn dossiers_steam() -> Vec<PathBuf> {
 
 #[cfg(windows)]
 fn steam_du_registre() -> Option<PathBuf> {
-    let sortie = std::process::Command::new("reg").args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"]).output().ok()?;
+    use std::os::windows::process::CommandExt;
+    let sortie = std::process::Command::new("reg")
+        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .ok()?;
     let t = String::from_utf8_lossy(&sortie.stdout);
     let ligne = t.lines().find(|l| l.contains("SteamPath"))?;
     let v = ligne.split("REG_SZ").nth(1)?.trim();
