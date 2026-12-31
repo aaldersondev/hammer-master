@@ -61,6 +61,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("Hammer Master", options, Box::new(move |cc| {
+        langue::charger_polices(&cc.egui_ctx);
         icones::charger(&cc.egui_ctx);
         Ok(Box::new(app::Editeur::new(carte, script)))
     }))

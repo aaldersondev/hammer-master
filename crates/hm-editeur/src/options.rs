@@ -28,8 +28,8 @@ pub struct Options {
     pub distance_modeles: f32,
     /// Débuts de chemins de matériaux absents du navigateur de textures (« Material directory exclusion list »).
     pub exclus: Vec<String>,
-    /// Langue de l'interface : anglais, ou le français du source ; au premier lancement, celle du système.
-    pub anglais: bool,
+    /// Langue de l'interface : français, anglais ou chinois simplifié ; au premier lancement, celle du système.
+    pub langue: crate::langue::Langue,
 }
 
 impl Default for Options {
@@ -50,7 +50,7 @@ impl Default for Options {
             filtrer_textures: true,
             distance_modeles: 0.0,
             exclus: ["models/", "vgui/", "console/", "hud/"].map(String::from).to_vec(),
-            anglais: crate::langue::systeme_anglais(),
+            langue: crate::langue::systeme_langue(),
         }
     }
 }
@@ -74,7 +74,7 @@ impl Options {
 
     /// Met l'interface dans la langue choisie.
     pub fn appliquer(self) -> Options {
-        crate::langue::choisir(self.anglais);
+        crate::langue::choisir_langue(self.langue);
         self
     }
 
@@ -108,7 +108,7 @@ impl Options {
                 "filtrer_textures" => o.filtrer_textures = v == "oui",
                 "distance_modeles" => o.distance_modeles = f(o.distance_modeles, 0.0, 200000.0),
                 "exclus" => o.exclus = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
-                "langue" => o.anglais = v == "en",
+                "langue" => o.langue = crate::langue::Langue::from_code(v),
                 _ => {}
             }
         }
@@ -133,7 +133,7 @@ impl Options {
             oui(self.filtrer_textures),
             self.distance_modeles,
             self.exclus.join(", "),
-            if self.anglais { "en" } else { "fr" }
+            self.langue.code()
         )
     }
 }
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn relire_ce_qui_est_ecrit() {
-        let o = Options { fov: 75.0, vitesse: 800.0, vitesse_rapide: 3000.0, sensibilite: 0.4, inverser_y: true, sauvegarde_min: 5, distance: 32768.0, surligner_64: false, surligner_n: 0, cacher_petite_grille: false, fleches: false, grille_pointillee: true, filtrer_textures: false, distance_modeles: 3000.0, exclus: vec!["models/".into(), "effects/".into()], anglais: !Options::default().anglais };
+        let o = Options { fov: 75.0, vitesse: 800.0, vitesse_rapide: 3000.0, sensibilite: 0.4, inverser_y: true, sauvegarde_min: 5, distance: 32768.0, surligner_64: false, surligner_n: 0, cacher_petite_grille: false, fleches: false, grille_pointillee: true, filtrer_textures: false, distance_modeles: 3000.0, exclus: vec!["models/".into(), "effects/".into()], langue: if Options::default().langue == crate::langue::Langue::ZhCn { crate::langue::Langue::Fr } else { crate::langue::Langue::ZhCn } };
         assert_eq!(Options::lire(&o.ecrire()), o);
         // clés inconnues ignorées, valeurs illisibles ou hors bornes : défaut ou bornée
         let l = Options::lire("fov = beaucoup\nvitesse = 1e9\nautre = 3\nsauvegarde_min = 0");
